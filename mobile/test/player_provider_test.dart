@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:dio/dio.dart'
+    show DioException, DioExceptionType, RequestOptions;
 import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:media_kit/media_kit.dart' as mk;
 import 'package:media_kit_video/media_kit_video.dart' as mkv;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -13,6 +17,7 @@ import 'package:fan_web/api/api_client.dart';
 import 'package:fan_web/api/media_api.dart';
 import 'package:fan_web/models/anime.dart';
 import 'package:fan_web/models/download.dart';
+import 'package:fan_web/models/user.dart';
 import 'package:fan_web/providers/anime_provider.dart';
 import 'package:fan_web/providers/auth_provider.dart';
 import 'package:fan_web/providers/download_provider.dart';
@@ -238,6 +243,8 @@ void main() {
   _sessionWiringTests();
   _seekByTests();
   _skipSeekWiringTests();
+  _manualWatchedTests();
+  _episodePickerTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -254,6 +261,11 @@ class _FakeNativePlayer implements mk.Player {
   int openCount = 0;
   int playCount = 0;
   int pauseCount = 0;
+  int disposeCount = 0;
+  // 非空时 native pause 挂起到 gate 完成。
+  Completer<void>? pauseGate;
+  // 默认关闭：开启后下一次 pause 抛错（仅生效一次）。
+  bool failNextPause = false;
   final List<Duration> seeks = <Duration>[];
   final List<double> rateWrites = <double>[];
   Completer<void>? openGate;
@@ -327,6 +339,15 @@ class _FakeNativePlayer implements mk.Player {
   @override
   Future<void> pause() async {
     pauseCount++;
+    final shouldFail = failNextPause;
+    failNextPause = false;
+    final gate = pauseGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    if (shouldFail) {
+      throw StateError('pause failed');
+    }
     _playing = false;
     playingController.add(false);
   }
@@ -355,7 +376,9 @@ class _FakeNativePlayer implements mk.Player {
   Future<void> setSubtitleTrack(mk.SubtitleTrack track) async {}
 
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async {
+    disposeCount++;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -384,12 +407,14 @@ class _FakeMediaApi extends MediaApi {
   _FakeMediaApi() : super(ApiClient());
 
   int fetchCount = 0;
+  final List<int> requestedEpisodeIds = <int>[];
   Completer<void>? fetchGate;
   Object? fetchError;
 
   @override
   Future<MediaTokenResult> fetchMediaToken(int episodeId) async {
     fetchCount++;
+    requestedEpisodeIds.add(episodeId);
     final gate = fetchGate;
     if (gate != null) {
       await gate.future;
@@ -438,18 +463,33 @@ class _NoDownloadNotifier extends DownloadNotifier {
 }
 
 class _Natives {
+  _Natives({
+    FakeAnimeApi? animeApi,
+    FakeProgressApi? progressApi,
+    this.apiServerUrl = 'http://127.0.0.1:8080',
+  }) : animeApi = animeApi ?? FakeAnimeApi(),
+       progressApi = progressApi ?? _SessionProgressApi();
+
   final List<_FakeNativePlayer> players = <_FakeNativePlayer>[];
   final _FakeMediaApi mediaApi = _FakeMediaApi();
+  final FakeAnimeApi animeApi;
+  final FakeProgressApi progressApi;
+  // 全局 ApiClient 配置到的测试服务器（保留进度 API 替身）。
+  final String apiServerUrl;
+  late SharedPreferences prefs;
+  late _MutableAuthNotifier authNotifier;
 
   Future<List<Override>> overrides() async {
     SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
+    prefs = await SharedPreferences.getInstance();
     return [
       sharedPreferencesProvider.overrideWithValue(prefs),
-      apiClientProvider.overrideWithValue(ApiClient()),
-      authProvider.overrideWith(() => FixedAuthNotifier(userAuthState())),
-      animeApiProvider.overrideWithValue(FakeAnimeApi()),
-      progressApiProvider.overrideWithValue(_SessionProgressApi()),
+      apiClientProvider.overrideWithValue(ApiClient()..configure(apiServerUrl)),
+      authProvider.overrideWith(
+        () => authNotifier = _MutableAuthNotifier(userAuthState()),
+      ),
+      animeApiProvider.overrideWithValue(animeApi),
+      progressApiProvider.overrideWithValue(progressApi),
       mediaApiProvider.overrideWithValue(mediaApi),
       downloadProvider.overrideWith(_NoDownloadNotifier.new),
       playerEngineFactoryProvider.overrideWithValue(() {
@@ -1288,6 +1328,1075 @@ void _skipSeekWiringTests() {
       );
       expect(wide, narrow);
       expect(longer, narrow);
+    });
+  });
+}
+
+// ── 选集与手动标为已看完：真实 GoRouter + PlayerScreen + PlayerNotifier ──
+
+const _serverUrl = 'http://127.0.0.1:8080';
+
+/// 推进帧并让真实事件循环跑一轮：真实 autoDispose 的释放回调在 FakeAsync 之外调度，
+/// 其后续（订阅取消、原生释放、outbox 写入）需要真实事件循环推进。
+Future<void> _settleIo(WidgetTester tester, [int frames = 10]) async {
+  for (var i = 0; i < frames; i++) {
+    await tester.pump(const Duration(milliseconds: 10));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+  }
+}
+
+const _otherUser = User(
+  id: 3,
+  username: 'viewer2',
+  isAdmin: false,
+  createdAt: '2026-08-01T00:00:00Z',
+);
+
+/// 可在测试中切换登录状态的认证替身（同服换账号 / 只换 token）。
+class _MutableAuthNotifier extends FixedAuthNotifier {
+  _MutableAuthNotifier(super.fixed);
+
+  void setAuth(AuthState next) => state = next;
+}
+
+typedef _ReportCall = ({
+  int episodeId,
+  int position,
+  bool watched,
+  String? token,
+});
+
+/// 进度 API 替身：按集返回 watched，记录全部上报并可挂起/注入失败。
+class _ScriptedProgressApi extends _SessionProgressApi {
+  final Set<int> watchedEpisodes = <int>{};
+  final List<_ReportCall> reports = <_ReportCall>[];
+  // 非空时手动标记（position=0 哨兵）挂起到 gate 完成。
+  Completer<void>? manualGate;
+  // 依次消费的手动标记失败。
+  final List<Object> manualErrors = <Object>[];
+  // 自动上报（正位置）统一失败，模拟离线。
+  Object? autoReportError;
+
+  List<_ReportCall> get manualReports =>
+      reports.where((call) => call.position == 0).toList(growable: false);
+
+  @override
+  Future<EpisodeProgress> getEpisodeProgress(int episodeId) async {
+    return EpisodeProgress(
+      episodeId: episodeId,
+      position: 0,
+      watched: watchedEpisodes.contains(episodeId),
+      updatedAt: '',
+    );
+  }
+
+  @override
+  Future<void> reportProgress(
+    int episodeId,
+    int position,
+    bool watched, {
+    String? token,
+  }) async {
+    reports.add((
+      episodeId: episodeId,
+      position: position,
+      watched: watched,
+      token: token,
+    ));
+    if (position == 0) {
+      final gate = manualGate;
+      if (gate != null) {
+        await gate.future;
+      }
+      if (manualErrors.isNotEmpty) {
+        throw manualErrors.removeAt(0);
+      }
+      return;
+    }
+    final error = autoReportError;
+    if (error != null) {
+      throw error;
+    }
+  }
+}
+
+/// 集数 API 替身：可注入失败、挂起并计数。
+class _ScriptedAnimeApi extends FakeAnimeApi {
+  int listEpisodesCount = 0;
+  Completer<void>? listGate;
+  final List<Object> listEpisodesErrors = <Object>[];
+
+  @override
+  Future<List<Episode>> listEpisodes(int animeId) async {
+    listEpisodesCount++;
+    final gate = listGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    if (listEpisodesErrors.isNotEmpty) {
+      throw listEpisodesErrors.removeAt(0);
+    }
+    return episodes;
+  }
+}
+
+/// 列表 ID 与集号不同：[100, 105, 122] 显示第 [1, 5, 8] 话；
+/// 另含异番、非正 ID 与重复 ID 行，验证过滤与去重。
+_ScriptedAnimeApi _pickerAnimeApi() =>
+    _ScriptedAnimeApi()
+      ..episodes = const <Episode>[
+        Episode(
+          id: 100,
+          animeId: 1,
+          epNumber: 1,
+          title: '序章',
+          filePath: '01.mkv',
+          duration: 1440,
+        ),
+        Episode(
+          id: 0,
+          animeId: 1,
+          epNumber: 2,
+          title: '无效',
+          filePath: '02.mkv',
+          duration: 1440,
+        ),
+        Episode(
+          id: 105,
+          animeId: 1,
+          epNumber: 5,
+          title: '第五话',
+          filePath: '05.mkv',
+          duration: 1440,
+        ),
+        Episode(
+          id: 105,
+          animeId: 1,
+          epNumber: 6,
+          title: '重复',
+          filePath: '06.mkv',
+          duration: 1440,
+        ),
+        Episode(
+          id: 300,
+          animeId: 9,
+          epNumber: 7,
+          title: '异番',
+          filePath: '07.mkv',
+          duration: 1440,
+        ),
+        Episode(
+          id: 122,
+          animeId: 1,
+          epNumber: 8,
+          title: '',
+          filePath: '08.mkv',
+          duration: 1440,
+        ),
+      ];
+
+/// 与 PlayerScreen 生产构造一致的 family key（经 watch 路由进入，标题「番剧」）。
+PlayerConfig _routeConfig(
+  int episodeId, {
+  required int episodeNumber,
+  int userId = 2,
+}) => PlayerConfig(
+  animeId: 1,
+  episodeId: episodeId,
+  userId: userId,
+  serverUrl: _serverUrl,
+  token: 'tok',
+  animeTitle: '番剧',
+  episodeNumber: episodeNumber,
+);
+
+/// 模拟详情页 / 继续看：await pushNamed('watch') 返回后才刷新。
+class _EntryPage extends StatefulWidget {
+  const _EntryPage({required this.harness});
+
+  final _RouteHarness harness;
+
+  @override
+  State<_EntryPage> createState() => _EntryPageState();
+}
+
+class _EntryPageState extends State<_EntryPage> {
+  Future<void> _open() async {
+    await context.pushNamed(
+      'watch',
+      pathParameters: const {'id': '1', 'epId': '100'},
+      extra: const PlayerLaunchInfo(animeTitle: '番剧', episodeNumber: 1),
+    );
+    if (mounted) {
+      widget.harness.refreshCount++;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: FilledButton(
+          key: const Key('open-player'),
+          onPressed: () => unawaited(_open()),
+          child: const Text('播放'),
+        ),
+      ),
+    );
+  }
+}
+
+class _RouteHarness {
+  _RouteHarness(this.tester, this.natives);
+
+  final WidgetTester tester;
+  final _Natives natives;
+  late final GoRouter router;
+  int refreshCount = 0;
+
+  ProviderContainer get container =>
+      ProviderScope.containerOf(tester.element(find.byType(PlayerScreen)));
+
+  PlayerState stateOf(PlayerConfig config) =>
+      container.read(playerProvider(config));
+
+  String get location => router.state.uri.toString();
+
+  Future<void> unmount() async {
+    // 真实卸载：不提前显式释放 notifier，由 autoDispose/容器释放走生产回调。
+    await tester.pumpWidget(const SizedBox());
+    await _settleIo(tester);
+    expect(tester.takeException(), isNull);
+  }
+}
+
+/// 以真实 GoRouter 挂载入口页，并通过 pushNamed('watch') 进入第 1 话（ID 100）。
+Future<_RouteHarness> _mountWatchRoute(
+  WidgetTester tester, {
+  _Natives? natives,
+  Size size = const Size(360, 640),
+  double textScale = 1,
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.reset);
+  final harness = _RouteHarness(
+    tester,
+    natives ??
+        _Natives(
+          animeApi: _pickerAnimeApi(),
+          progressApi: _ScriptedProgressApi(),
+        ),
+  );
+  final router = GoRouter(
+    initialLocation: '/',
+    routes: [
+      GoRoute(
+        path: '/',
+        builder: (context, state) => _EntryPage(harness: harness),
+      ),
+      GoRoute(
+        path: '/animes/:id/watch/:epId',
+        name: 'watch',
+        builder: (context, state) {
+          final launch = state.extra is PlayerLaunchInfo
+              ? state.extra! as PlayerLaunchInfo
+              : null;
+          return PlayerScreen(
+            animeId: int.parse(state.pathParameters['id']!),
+            episodeId: int.parse(state.pathParameters['epId']!),
+            animeTitle: launch?.animeTitle,
+            episodeNumber: launch?.episodeNumber,
+          );
+        },
+      ),
+    ],
+  );
+  harness.router = router;
+  addTearDown(router.dispose);
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: await harness.natives.overrides(),
+      child: MaterialApp.router(
+        routerConfig: router,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(textScale)),
+          child: child!,
+        ),
+      ),
+    ),
+  );
+  await _settleIo(tester);
+  await tester.tap(find.byKey(const Key('open-player')));
+  await _settleIo(tester, 20);
+  expect(find.byType(PlayerScreen), findsOneWidget);
+  expect(harness.natives.players, hasLength(1));
+  final state = harness.stateOf(_routeConfig(100, episodeNumber: 1));
+  expect(state.isPlaying, isTrue);
+  expect(state.isLoading, isFalse);
+  return harness;
+}
+
+IconButton _markButton(WidgetTester tester) =>
+    tester.widget<IconButton>(find.byKey(const Key('player-mark-watched')));
+
+IconButton _iconButtonWithTooltip(WidgetTester tester, String tooltip) =>
+    tester.widget<IconButton>(
+      find.ancestor(
+        of: find.byTooltip(tooltip),
+        matching: find.byType(IconButton),
+      ),
+    );
+
+Future<void> _openPicker(WidgetTester tester) async {
+  await tester.tap(find.byKey(const Key('player-episode-picker')));
+  await _settleIo(tester, 30);
+}
+
+/// 选集面板打开时控制层透明度（1 = 可见）。
+double _controlsOpacity(WidgetTester tester) => tester
+    .widget<AnimatedOpacity>(
+      find
+          .ancestor(
+            of: find.byTooltip('退出播放器'),
+            matching: find.byType(AnimatedOpacity),
+          )
+          .first,
+    )
+    .opacity;
+
+/// 当前 outbox 中的记录（progress_outbox_v1 原样解码）。
+List<Map<String, dynamic>> _outboxRecords(_Natives natives) {
+  final raw = natives.prefs.getString('progress_outbox_v1');
+  if (raw == null || raw.isEmpty) {
+    return const [];
+  }
+  final decoded = jsonDecode(raw);
+  final values = decoded is Map ? decoded.values : decoded as List;
+  return values
+      .whereType<Map>()
+      .map(Map<String, dynamic>.from)
+      .toList(growable: false);
+}
+
+void _manualWatchedTests() {
+  group('Player manual watched', () {
+    testWidgets('暂停且 0 秒、时长未知时标记：发 (id,0,true,token)，无播放器操作，不写 outbox', (
+      tester,
+    ) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final player = harness.natives.players.single;
+      final config = _routeConfig(100, episodeNumber: 1);
+
+      await tester.tap(find.byTooltip('暂停'));
+      await _settleIo(tester);
+      var state = harness.stateOf(config);
+      expect(state.isPlaying, isFalse);
+      expect(state.position, Duration.zero);
+      expect(state.duration, Duration.zero);
+      expect(state.canMarkWatched, isTrue);
+      expect(find.byTooltip('标为已看完'), findsOneWidget);
+      final pauses = player.pauseCount;
+      final plays = player.playCount;
+      final seeks = player.seeks.length;
+      final rates = player.rateWrites.length;
+      final opens = player.openCount;
+
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      expect(progress.manualReports, [
+        (episodeId: 100, position: 0, watched: true, token: 'tok'),
+      ]);
+      state = harness.stateOf(config);
+      expect(state.isWatched, isTrue);
+      expect(state.isMarkingWatched, isFalse);
+      expect(state.isPlaying, isFalse);
+      expect(state.position, Duration.zero);
+      expect(state.isCompleted, isFalse);
+      expect(find.byTooltip('已看完'), findsOneWidget);
+      expect(_markButton(tester).onPressed, isNull);
+      expect(player.pauseCount, pauses);
+      expect(player.playCount, plays);
+      expect(player.seeks.length, seeks);
+      expect(player.rateWrites.length, rates);
+      expect(player.openCount, opens);
+      // 手动 0 秒不写入 PendingProgress。
+      expect(
+        _outboxRecords(harness.natives).where((r) => r['episode_id'] == 100),
+        isEmpty,
+      );
+
+      await harness.unmount();
+    });
+
+    testWidgets('在途重复点击只发一次：显示标记中…，ACK 后只变更标记 UI', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final player = harness.natives.players.single;
+      final config = _routeConfig(100, episodeNumber: 1);
+      progress.manualGate = Completer<void>();
+      final plays = player.playCount;
+      final pauses = player.pauseCount;
+
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester, 2);
+      expect(harness.stateOf(config).isMarkingWatched, isTrue);
+      expect(find.byTooltip('标记中…'), findsOneWidget);
+      expect(_markButton(tester).onPressed, isNull);
+      await tester.tap(
+        find.byKey(const Key('player-mark-watched')),
+        warnIfMissed: false,
+      );
+      // 绕过 UI 再调一次：在途资格不满足，不发第二个请求。
+      await harness.container
+          .read(playerProvider(config).notifier)
+          .markCurrentEpisodeWatched();
+      await _settleIo(tester, 2);
+      expect(progress.manualReports, hasLength(1));
+
+      progress.manualGate!.complete();
+      await _settleIo(tester);
+      final state = harness.stateOf(config);
+      expect(state.isWatched, isTrue);
+      expect(state.isMarkingWatched, isFalse);
+      expect(state.isPlaying, isTrue);
+      expect(find.byTooltip('已看完'), findsOneWidget);
+      expect(progress.manualReports, hasLength(1));
+      expect(player.playCount, plays);
+      expect(player.pauseCount, pauses);
+      expect(player.seeks, isEmpty);
+
+      await harness.unmount();
+    });
+
+    testWidgets('离线失败不显示成功、可重试；期间无 seek/pause/play', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final player = harness.natives.players.single;
+      final config = _routeConfig(100, episodeNumber: 1);
+      progress.manualErrors.add(
+        DioException(
+          requestOptions: RequestOptions(path: 'progress/100'),
+          type: DioExceptionType.connectionError,
+        ),
+      );
+      final plays = player.playCount;
+      final pauses = player.pauseCount;
+
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      var state = harness.stateOf(config);
+      expect(state.isWatched, isFalse);
+      expect(state.isMarkingWatched, isFalse);
+      expect(state.error, isNull);
+      expect(find.text('标记失败：无法连接服务器，请检查地址或网络'), findsWidgets);
+      expect(find.byTooltip('标为已看完'), findsOneWidget);
+      expect(_markButton(tester).onPressed, isNotNull);
+
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester);
+      state = harness.stateOf(config);
+      expect(state.isWatched, isTrue);
+      expect(progress.manualReports, hasLength(2));
+      expect(
+        progress.manualReports.every(
+          (call) =>
+              call.episodeId == 100 && call.watched && call.token == 'tok',
+        ),
+        isTrue,
+      );
+      expect(player.playCount, plays);
+      expect(player.pauseCount, pauses);
+      expect(player.seeks, isEmpty);
+
+      await harness.unmount();
+    });
+
+    testWidgets('业务码 1002：提示已不存在，不设已看、不换集', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final config = _routeConfig(100, episodeNumber: 1);
+      progress.manualErrors.add(const ApiException(1002, '集数不存在'));
+
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('标记失败：该集已不存在，请重新加载集数列表'), findsWidgets);
+      final state = harness.stateOf(config);
+      expect(state.isWatched, isFalse);
+      expect(state.isMarkingWatched, isFalse);
+      expect(harness.natives.players, hasLength(1));
+      expect(find.text('番剧  第1话'), findsOneWidget);
+
+      await harness.unmount();
+    });
+
+    testWidgets('初始化读取 watched=true：入口为禁用的已看完；自动上报 false 不降级', (tester) async {
+      final progress = _ScriptedProgressApi()..watchedEpisodes.add(100);
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: _Natives(animeApi: _pickerAnimeApi(), progressApi: progress),
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(find.byTooltip('已看完'), findsOneWidget);
+      expect(_markButton(tester).onPressed, isNull);
+
+      harness.natives.players.single.setPosition(const Duration(seconds: 10));
+      await _settleIo(tester, 2);
+      await harness.container.read(playerProvider(config).notifier).pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((call) => call.position == 10 && !call.watched),
+        isNotEmpty,
+      );
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(progress.manualReports, isEmpty);
+
+      await harness.unmount();
+    });
+
+    testWidgets('自动上报 ended 明确成功后合并 watched=true（使用当下单请求 token）', (
+      tester,
+    ) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final player = harness.natives.players.single;
+      final config = _routeConfig(100, episodeNumber: 1);
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(minutes: 23, seconds: 50));
+      await _settleIo(tester, 2);
+      expect(harness.stateOf(config).isWatched, isFalse);
+
+      player.completedController.add(true);
+      await _settleIo(tester);
+      expect(
+        progress.reports.where(
+          (call) =>
+              call.episodeId == 100 &&
+              call.watched &&
+              call.position > 0 &&
+              call.token == 'tok',
+        ),
+        isNotEmpty,
+      );
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(progress.manualReports, isEmpty);
+
+      await harness.unmount();
+    });
+
+    testWidgets('旧请求在真实换集后完成：不污染新集，旧 provider 已真实释放', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final oldPlayer = harness.natives.players.single;
+      progress.manualGate = Completer<void>();
+
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester, 2);
+      expect(find.byTooltip('标记中…'), findsOneWidget);
+
+      await _openPicker(tester);
+      await tester.tap(find.byKey(const Key('player-episode-option-122')));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(2));
+      expect(oldPlayer.disposeCount, 1);
+      final newConfig = _routeConfig(122, episodeNumber: 8);
+      var state = harness.stateOf(newConfig);
+      expect(state.isMarkingWatched, isFalse);
+      expect(state.isWatched, isFalse);
+      expect(find.byTooltip('标为已看完'), findsOneWidget);
+
+      progress.manualGate!.complete();
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      state = harness.stateOf(newConfig);
+      expect(state.isWatched, isFalse);
+      expect(state.isMarkingWatched, isFalse);
+      expect(find.byTooltip('标为已看完'), findsOneWidget);
+      // 请求仍归原 ID。
+      expect(progress.manualReports, [
+        (episodeId: 100, position: 0, watched: true, token: 'tok'),
+      ]);
+
+      await harness.unmount();
+    });
+
+    testWidgets('同服换用户不沿用旧 watched，迟到结果不写给新用户', (tester) async {
+      final progress = _ScriptedProgressApi()..watchedEpisodes.add(100);
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: _Natives(animeApi: _pickerAnimeApi(), progressApi: progress),
+      );
+      expect(find.byTooltip('已看完'), findsOneWidget);
+      final userTwoPlayer = harness.natives.players.single;
+
+      // 同服切到用户 3：服务端对用户 3 尚无已看记录。
+      progress.watchedEpisodes.clear();
+      harness.natives.authNotifier.setAuth(
+        const AuthState.authenticated(
+          user: _otherUser,
+          token: 'tok3',
+          serverUrl: _serverUrl,
+        ),
+      );
+      await _settleIo(tester, 20);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(2));
+      expect(userTwoPlayer.disposeCount, 1);
+      final userThree = _routeConfig(100, episodeNumber: 1, userId: 3);
+      expect(harness.stateOf(userThree).isWatched, isFalse);
+      expect(find.byTooltip('标为已看完'), findsOneWidget);
+
+      // 用户 3 的标记在途时切回用户 2，迟到 ACK 不得写给用户 2。
+      progress.manualGate = Completer<void>();
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester, 2);
+      expect(find.byTooltip('标记中…'), findsOneWidget);
+      harness.natives.authNotifier.setAuth(userAuthState());
+      await _settleIo(tester, 20);
+      expect(harness.natives.players, hasLength(3));
+      final userTwo = _routeConfig(100, episodeNumber: 1);
+      expect(harness.stateOf(userTwo).isWatched, isFalse);
+
+      progress.manualGate!.complete();
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      final state = harness.stateOf(userTwo);
+      expect(state.isWatched, isFalse);
+      expect(state.isMarkingWatched, isFalse);
+      expect(find.byTooltip('标为已看完'), findsOneWidget);
+      expect(progress.manualReports, [
+        (episodeId: 100, position: 0, watched: true, token: 'tok3'),
+      ]);
+
+      await harness.unmount();
+    });
+
+    testWidgets('全局 ApiClient 指向其它服务器：身份不匹配不发请求', (tester) async {
+      final progress = _ScriptedProgressApi();
+      final natives = _Natives(
+        progressApi: progress,
+        apiServerUrl: 'http://10.0.0.9:8080',
+      );
+      final container = ProviderContainer(overrides: await natives.overrides());
+      final subscription = container.listen<PlayerState>(
+        playerProvider(_configFor(7)),
+        (_, _) {},
+      );
+      await _settleIo(tester);
+      final notifier = container.read(playerProvider(_configFor(7)).notifier);
+      expect(subscription.read().canMarkWatched, isTrue);
+
+      await notifier.markCurrentEpisodeWatched();
+      await _settleIo(tester, 2);
+      expect(progress.manualReports, isEmpty);
+      expect(subscription.read().isMarkingWatched, isFalse);
+      expect(subscription.read().isWatched, isFalse);
+
+      await _disposeWhileMounted(tester, notifier);
+      subscription.close();
+      container.dispose();
+      await _settleIo(tester);
+    });
+  });
+}
+
+void _episodePickerTests() {
+  group('Player episode picker', () {
+    testWidgets('列表 ID≠集号：选非相邻集以新 ID 取票起播，Video 不复用，旧 provider 真实释放', (
+      tester,
+    ) async {
+      final harness = await _mountWatchRoute(tester);
+      final animeApi = harness.natives.animeApi as _ScriptedAnimeApi;
+      final oldPlayer = harness.natives.players.single;
+      final screenState = tester.state(find.byType(PlayerScreen));
+      final oldVideoState = tester.state(find.byType(mkv.Video));
+      expect(find.text('番剧  第1话'), findsOneWidget);
+      expect(find.byTooltip('上一集'), findsNothing);
+      expect(find.byTooltip('下一集'), findsOneWidget);
+
+      // 同账号同服只换 token：保留实例与列表，不重新请求。
+      harness.natives.authNotifier.setAuth(
+        const AuthState.authenticated(
+          user: testUser,
+          token: 'tok-refreshed',
+          serverUrl: _serverUrl,
+        ),
+      );
+      await _settleIo(tester);
+      expect(harness.natives.players, hasLength(1));
+      expect(animeApi.listEpisodesCount, 1);
+
+      await _openPicker(tester);
+      expect(
+        find.byKey(const Key('player-episode-option-100')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('player-episode-option-105')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('player-episode-option-122')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('player-episode-option-0')), findsNothing);
+      expect(find.byKey(const Key('player-episode-option-300')), findsNothing);
+      expect(find.byType(ListTile), findsNWidgets(3));
+      expect(find.text('第8话'), findsOneWidget);
+      expect(find.text('第五话'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('player-episode-option-100')),
+          matching: find.text('当前'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('player-episode-option-122')));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(oldPlayer.pauseCount, greaterThanOrEqualTo(1));
+      expect(harness.natives.players, hasLength(2));
+      expect(harness.natives.mediaApi.requestedEpisodeIds, [100, 122]);
+      final newPlayer = harness.natives.players.last;
+      expect(newPlayer.openCount, 1);
+      expect(
+        harness.stateOf(_routeConfig(122, episodeNumber: 8)).isPlaying,
+        isTrue,
+      );
+      expect(find.text('番剧  第8话'), findsOneWidget);
+      expect(
+        identical(tester.state(find.byType(PlayerScreen)), screenState),
+        isTrue,
+      );
+      final newVideoState = tester.state(find.byType(mkv.Video));
+      expect(identical(newVideoState, oldVideoState), isFalse);
+      expect(
+        identical(
+          tester.widget<mkv.Video>(find.byType(mkv.Video)).controller.player,
+          newPlayer,
+        ),
+        isTrue,
+      );
+      // 旧 provider 被真实 autoDispose 释放（未显式调用 dispose），且无异常。
+      expect(oldPlayer.disposeCount, 1);
+      // 上一集为 105（共用页内换集入口），无下一集。
+      expect(find.byTooltip('上一集'), findsOneWidget);
+      expect(find.byTooltip('下一集'), findsNothing);
+      // 路由仍保留进入时的集 ID。
+      expect(harness.location, '/animes/1/watch/100');
+
+      await tester.tap(find.byTooltip('上一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(3));
+      expect(harness.natives.mediaApi.requestedEpisodeIds.last, 105);
+      expect(find.text('番剧  第5话'), findsOneWidget);
+      expect(newPlayer.disposeCount, 1);
+      expect(
+        identical(tester.state(find.byType(PlayerScreen)), screenState),
+        isTrue,
+      );
+      // 同身份换集复用列表。
+      expect(animeApi.listEpisodesCount, 1);
+      expect(harness.refreshCount, 0);
+
+      await harness.unmount();
+      expect(harness.natives.players.every((p) => p.disposeCount == 1), isTrue);
+    });
+
+    testWidgets('取消（关闭/遮罩/返回键）：不换集、不离开播放器；面板打开时控制层不隐藏', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final player = harness.natives.players.single;
+      final config = _routeConfig(100, episodeNumber: 1);
+      final pauses = player.pauseCount;
+
+      await _openPicker(tester);
+      await tester.pump(const Duration(seconds: 4));
+      await _settleIo(tester);
+      expect(_controlsOpacity(tester), 1);
+      expect(harness.stateOf(config).isPlaying, isTrue);
+      await tester.tap(find.byTooltip('关闭'));
+      await _settleIo(tester, 30);
+      expect(find.byKey(const Key('player-episode-option-100')), findsNothing);
+      // 关闭后恢复控制层隐藏机制。
+      await tester.pump(const Duration(seconds: 4));
+      await _settleIo(tester);
+      expect(_controlsOpacity(tester), 0);
+
+      // 单击画面重新显示控制层（等待双击判定超时）。
+      await tester.tapAt(const Offset(180, 320));
+      await tester.pump(const Duration(milliseconds: 400));
+      await _settleIo(tester);
+      expect(_controlsOpacity(tester), 1);
+      await _openPicker(tester);
+      expect(
+        find.byKey(const Key('player-episode-option-100')),
+        findsOneWidget,
+      );
+      // 点击遮罩关闭。
+      await tester.tapAt(const Offset(180, 60));
+      await _settleIo(tester, 30);
+      expect(find.byKey(const Key('player-episode-option-100')), findsNothing);
+
+      await _openPicker(tester);
+      expect(
+        find.byKey(const Key('player-episode-option-100')),
+        findsOneWidget,
+      );
+      await tester.binding.handlePopRoute();
+      await _settleIo(tester, 30);
+      expect(find.byKey(const Key('player-episode-option-100')), findsNothing);
+      expect(find.byType(PlayerScreen), findsOneWidget);
+
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(1));
+      expect(player.pauseCount, pauses);
+      expect(harness.stateOf(config).isPlaying, isTrue);
+      expect(harness.refreshCount, 0);
+
+      await harness.unmount();
+    });
+
+    testWidgets('点击已加载的当前集只关闭面板', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final player = harness.natives.players.single;
+      await _openPicker(tester);
+      await tester.tap(find.byKey(const Key('player-episode-option-100')));
+      await _settleIo(tester, 30);
+      expect(find.byKey(const Key('player-episode-option-100')), findsNothing);
+      expect(harness.natives.players, hasLength(1));
+      expect(player.pauseCount, 0);
+      expect(find.text('番剧  第1话'), findsOneWidget);
+      await harness.unmount();
+    });
+
+    testWidgets('失败显示重试并在同一面板内更新；空列表显示暂无可选集数', (tester) async {
+      final animeApi = _pickerAnimeApi()
+        ..listEpisodesErrors.add(const ApiException(9999, '服务器错误'));
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: _Natives(
+          animeApi: animeApi,
+          progressApi: _ScriptedProgressApi(),
+        ),
+      );
+      expect(animeApi.listEpisodesCount, 1);
+      expect(find.byTooltip('下一集'), findsNothing);
+
+      await _openPicker(tester);
+      expect(find.text('加载集数失败'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+
+      animeApi.listGate = Completer<void>();
+      await tester.tap(find.text('重试'));
+      await _settleIo(tester, 2);
+      expect(animeApi.listEpisodesCount, 2);
+      expect(find.text('加载集数失败'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      // 加载中刷新不可用：同一身份一次只有一个请求在途。
+      final refresh = tester.widget<IconButton>(
+        find.ancestor(
+          of: find.byIcon(Icons.refresh),
+          matching: find.byType(IconButton),
+        ),
+      );
+      expect(refresh.onPressed, isNull);
+
+      animeApi.listGate!.complete();
+      animeApi.listGate = null;
+      await _settleIo(tester);
+      expect(animeApi.listEpisodesCount, 2);
+      expect(
+        find.byKey(const Key('player-episode-option-122')),
+        findsOneWidget,
+      );
+      // 父页共用快照：下一集出现。
+      expect(find.byTooltip('下一集'), findsOneWidget);
+
+      animeApi.episodes = const <Episode>[];
+      await tester.tap(find.byTooltip('刷新集数'));
+      await _settleIo(tester);
+      expect(animeApi.listEpisodesCount, 3);
+      expect(find.text('暂无可选集数'), findsOneWidget);
+      expect(find.byType(ListTile), findsNothing);
+
+      await tester.tap(find.byTooltip('关闭'));
+      await _settleIo(tester, 30);
+      expect(find.byTooltip('下一集'), findsNothing);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(1));
+      await harness.unmount();
+    });
+
+    testWidgets('真实 GoRouter：选集不提前完成 pushNamed Future，退出返回原入口后刷新一次', (
+      tester,
+    ) async {
+      final harness = await _mountWatchRoute(tester);
+      await _openPicker(tester);
+      await tester.tap(find.byKey(const Key('player-episode-option-122')));
+      await _settleIo(tester, 30);
+      expect(find.text('番剧  第8话'), findsOneWidget);
+      expect(harness.refreshCount, 0);
+      expect(harness.location, '/animes/1/watch/100');
+
+      // 页内上一集同样不完成原入口的等待 Future。
+      await tester.tap(find.byTooltip('上一集'));
+      await _settleIo(tester, 30);
+      expect(find.text('番剧  第5话'), findsOneWidget);
+      expect(harness.refreshCount, 0);
+      expect(harness.location, '/animes/1/watch/100');
+
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(PlayerScreen), findsNothing);
+      expect(find.byKey(const Key('open-player')), findsOneWidget);
+      expect(harness.location, '/');
+      expect(harness.refreshCount, 1);
+      expect(harness.natives.players.every((p) => p.disposeCount == 1), isTrue);
+
+      await tester.pumpWidget(const SizedBox());
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('native pause 挂起时退出：释放 gate 后无失效 Ref 异常，旧集正断点进入其身份的 outbox', (
+      tester,
+    ) async {
+      final progress = _ScriptedProgressApi()
+        ..autoReportError = DioException(
+          requestOptions: RequestOptions(path: 'progress/100'),
+          type: DioExceptionType.connectionError,
+        );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: _Natives(animeApi: _pickerAnimeApi(), progressApi: progress),
+      );
+      final player = harness.natives.players.single;
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 100));
+      await _settleIo(tester, 2);
+      player.pauseGate = Completer<void>();
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester);
+      expect(player.pauseCount, 1);
+      // 切换等待期间禁用播放、标记与新的选集；允许退出。
+      expect(_markButton(tester).onPressed, isNull);
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(const Key('player-episode-picker')))
+            .onPressed,
+        isNull,
+      );
+      expect(_iconButtonWithTooltip(tester, '下一集').onPressed, isNull);
+
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(find.byType(PlayerScreen), findsNothing);
+      expect(harness.refreshCount, 1);
+      expect(player.disposeCount, 1);
+
+      player.pauseGate!.complete();
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      // 未换集：没有为下一集创建新会话。
+      expect(harness.natives.players, hasLength(1));
+      expect(harness.natives.mediaApi.requestedEpisodeIds, [100]);
+      final records = _outboxRecords(harness.natives);
+      expect(
+        records.where(
+          (r) =>
+              r['server_url'] == _serverUrl &&
+              r['user_id'] == 2 &&
+              r['episode_id'] == 100 &&
+              r['position'] == 100 &&
+              r['watched'] == false,
+        ),
+        hasLength(1),
+      );
+
+      await tester.pumpWidget(const SizedBox());
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('暂停抛错：保持原集、释放门闩、提示重试，不强制恢复播放', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final player = harness.natives.players.single;
+      final plays = player.playCount;
+      player.failNextPause = true;
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('切换失败，请重试'), findsWidgets);
+      expect(harness.natives.players, hasLength(1));
+      expect(find.text('番剧  第1话'), findsOneWidget);
+      expect(_iconButtonWithTooltip(tester, '下一集').onPressed, isNotNull);
+      expect(player.playCount, plays);
+
+      await harness.unmount();
+    });
+
+    testWidgets('窄屏与横屏（textScaler 1.5）：顶栏入口与面板可用、无溢出', (tester) async {
+      const sizes = [Size(320, 568), Size(800, 360)];
+      for (final size in sizes) {
+        final harness = await _mountWatchRoute(
+          tester,
+          size: size,
+          textScale: 1.5,
+        );
+        expect(tester.takeException(), isNull, reason: '$size');
+        final picker = tester.getRect(
+          find.byKey(const Key('player-episode-picker')),
+        );
+        final mark = tester.getRect(
+          find.byKey(const Key('player-mark-watched')),
+        );
+        expect(picker.right, lessThanOrEqualTo(size.width), reason: '$size');
+        expect(mark.right, lessThanOrEqualTo(size.width), reason: '$size');
+        expect(picker.overlaps(mark), isFalse, reason: '$size');
+
+        await _openPicker(tester);
+        expect(tester.takeException(), isNull, reason: '$size');
+        final option = find.byKey(const Key('player-episode-option-122'));
+        await tester.scrollUntilVisible(
+          option,
+          60,
+          scrollable: find
+              .descendant(
+                of: find.byType(BottomSheet),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.tap(option);
+        await _settleIo(tester, 30);
+        expect(tester.takeException(), isNull, reason: '$size');
+        expect(find.text('番剧  第8话'), findsOneWidget, reason: '$size');
+        expect(harness.natives.players, hasLength(2), reason: '$size');
+
+        await tester.tap(find.byKey(const Key('player-mark-watched')));
+        await _settleIo(tester);
+        expect(find.byTooltip('已看完'), findsOneWidget, reason: '$size');
+        await harness.unmount();
+      }
     });
   });
 }

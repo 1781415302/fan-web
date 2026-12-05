@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:screen_brightness/screen_brightness.dart';
 import 'package:volume_controller/volume_controller.dart';
 
+import '../api/api_client.dart';
 import '../api/media_api.dart';
 import '../api/progress_api.dart';
 import '../models/anime.dart';
@@ -15,6 +16,7 @@ import '../models/playback_interaction.dart';
 import '../models/playback_seek.dart' show seekBaselineWindow, seekEndMargin;
 import '../services/playback_interaction_controller.dart';
 import '../services/progress_outbox.dart';
+import '../utils/api_error.dart';
 import 'anime_provider.dart';
 import 'auth_provider.dart';
 import 'download_provider.dart';
@@ -278,13 +280,20 @@ class PlayerNotifier extends Notifier<PlayerState> {
       writeRate: (rate) => player.setRate(rate),
       pauseAndReport: pauseAndReport,
       onRateChanged: _handleRateChanged,
-      onNotice: (message) => _setState(state.copyWith(notice: message)),
+      onNotice: (message) {
+        if (!_sessionActive) {
+          return;
+        }
+        _setState(state.copyWith(notice: message));
+      },
       initialLifecycleState:
           WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed,
     );
     _setupListeners();
+    // 真实 autoDispose 回调内禁止读取 state/ref：只同步标记关闭、解除计时与订阅，
+    // 并与显式 dispose() 共用同一释放 Future。
     ref.onDispose(() {
-      unawaited(dispose());
+      unawaited(_releaseOnRefDispose());
     });
     unawaited(_initialize());
     unawaited(_loadBrightness());
@@ -294,10 +303,16 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
   PlayerState get currentState => state;
 
+  /// 会话仍有效：未进入释放流程且 Ref 仍挂载。访问 state/ref 前先确认。
+  bool get _sessionActive => !_disposed && !_disposing && ref.mounted;
+
   /// 当前播放意图版本，只读转发控制器。
   int get playbackIntentRevision => _interaction.intentRevision;
 
   void _handleRateChanged(PlaybackRateSnapshot snapshot) {
+    if (!_sessionActive) {
+      return;
+    }
     final temporary = snapshot.temporaryRate;
     _setState(
       state.copyWith(
@@ -348,6 +363,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
         state.copyWith(
           savedPosition: _savedPosition,
           isRestoring: _savedPosition > 0,
+          // 服务端为观看状态权威；已确认的 true 不被 false 覆盖。
+          isWatched: state.isWatched || progress.watched,
         ),
       );
     } catch (_) {
@@ -566,6 +583,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   void _handlePlaying(bool playing) {
+    if (_disposed) {
+      return;
+    }
     final wasPlaying = state.isPlaying;
     _setState(state.copyWith(isPlaying: playing));
     _interaction.onPlayingChanged(playing);
@@ -579,6 +599,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   void _handleCompleted(bool completed) {
+    if (_disposed) {
+      return;
+    }
     _setState(
       state.copyWith(
         isCompleted: completed,
@@ -593,18 +616,30 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   void _handlePosition(Duration position) {
+    if (_disposed) {
+      return;
+    }
     _setState(state.copyWith(position: position));
   }
 
   void _handleDuration(Duration duration) {
+    if (_disposed) {
+      return;
+    }
     _setState(state.copyWith(duration: duration));
   }
 
   void _handleBuffering(bool buffering) {
+    if (_disposed) {
+      return;
+    }
     _setState(state.copyWith(isBuffering: buffering));
   }
 
   void _handleTracks(Tracks tracks) {
+    if (_disposed) {
+      return;
+    }
     final subtitleTracks = tracks.subtitle
         .where((track) => track.id != 'auto' && track.id != 'no')
         .toList(growable: false);
@@ -631,6 +666,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   void _handleTrack(Track track) {
+    if (_disposed) {
+      return;
+    }
     final subtitle = track.subtitle;
     // 仅在字幕轨真正变化时更新当前字幕;视频/音频轨变化带来的空字幕轨
     // (SubtitleTrack.empty, id 为 '')不应覆盖已选字幕,否则 UI 会误显示已选中(P7)。
@@ -645,6 +683,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   void _handleError(String message) {
+    if (_disposed) {
+      return;
+    }
     if (_mediaTokenRefreshInFlight) {
       return;
     }
@@ -698,6 +739,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
         await player.seek(Duration.zero);
       } catch (_) {
         // 已看完或服务端记录越界时，仍允许从头播放。
+      }
+      if (_disposed || _disposing) {
+        return;
       }
       _restoreHandled = true;
       _setState(
@@ -824,6 +868,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
       await player.play();
     } catch (_) {
       _startedPlayback = false;
+      if (_disposed || _disposing) {
+        return;
+      }
       _setState(state.copyWith(error: '播放失败，请检查网络或重新登录'));
     }
   }
@@ -831,11 +878,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
   void _startProgressTimer() {
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (state.isPlaying &&
+      if (!_disposing &&
+          !_disposed &&
+          state.isPlaying &&
           !state.isBuffering &&
-          !state.isRestoring &&
-          !_disposing &&
-          !_disposed) {
+          !state.isRestoring) {
         unawaited(_queueCurrentProgress());
       }
     });
@@ -860,18 +907,88 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
     // 首次 await 前同步清除播放意图。
     _interaction.requestPause();
+    // 同样在首个 await 前同步捕获旧集、位置、watched、身份与 outbox，并登记本地保存；
+    // native pause 返回后会话可能已被换集/退出释放，不能再读 state/ref。
+    final queued = _queueCurrentProgress();
     try {
       await player.pause();
     } finally {
-      await _queueCurrentProgress();
+      await queued;
     }
   }
 
   Future<void> pauseAndReport() => pause();
 
-  /// 将当前会话剧集单向标为已看。S0 仅落盘签名，实现由后续阶段完成。
-  Future<void> markCurrentEpisodeWatched() {
-    throw UnimplementedError('markCurrentEpisodeWatched 将在后续阶段实现');
+  /// 将当前会话剧集单向标为已看：固定发送 position=0 哨兵与 watched=true。
+  ///
+  /// 不触碰播放器位置、播放/暂停、倍速与字幕；操作性异常在此消费并以 notice 提示。
+  Future<void> markCurrentEpisodeWatched() async {
+    if (!_sessionActive || !_hasOpened) {
+      return;
+    }
+    if (!state.canMarkWatched) {
+      return;
+    }
+    final episodeId = config.episodeId;
+    if (episodeId <= 0) {
+      return;
+    }
+    final authState = ref.read(authProvider);
+    final token = authState.token;
+    if (token == null || token.isEmpty || !_matchesSessionIdentity(authState)) {
+      return;
+    }
+    // 第一个 await 前登记在途并发出请求；请求始终归属本会话的 episodeId。
+    _setState(state.copyWith(isMarkingWatched: true));
+    final request = _progressApi.reportProgress(
+      episodeId,
+      0,
+      true,
+      token: token,
+    );
+    try {
+      await request;
+    } catch (error) {
+      if (!_mayApplyAsyncResult()) {
+        return;
+      }
+      final message = error is ApiException && error.code == 1002
+          ? '该集已不存在，请重新加载集数列表'
+          : describeApiError(error);
+      _setState(
+        state.copyWith(isMarkingWatched: false, notice: '标记失败：$message'),
+      );
+      return;
+    }
+    if (!_mayApplyAsyncResult()) {
+      return;
+    }
+    _setState(state.copyWith(isWatched: true, isMarkingWatched: false));
+  }
+
+  /// 异步结果回写资格：会话未关闭、Ref 仍有效，且当前 user/server 仍与本会话一致。
+  /// 同用户同服务的票据刷新不改变归属。
+  bool _mayApplyAsyncResult() {
+    if (!_sessionActive) {
+      return false;
+    }
+    return _matchesSessionIdentity(ref.read(authProvider));
+  }
+
+  /// 当前登录身份与本会话 config 一致：有效登录、正 user ID 相同、服务器相同，
+  /// 且全局 ApiClient 指向对应的 `<serverUrl>/api/`。
+  bool _matchesSessionIdentity(AuthState authState) {
+    final user = authState.user;
+    if (authState.status != AuthStatus.authenticated ||
+        user == null ||
+        user.id <= 0 ||
+        user.id != config.userId ||
+        authState.serverUrl != config.serverUrl) {
+      return false;
+    }
+    final expectedBaseUrl = _apiBaseUrlFor(config.serverUrl);
+    return expectedBaseUrl != null &&
+        ref.read(apiClientProvider).baseUrl == expectedBaseUrl;
   }
 
   Future<void> seek(Duration position) async {
@@ -884,8 +1001,14 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _setSeekBaseline(target, seq);
     try {
       await player.seek(target);
+      if (_disposed || _disposing) {
+        return;
+      }
       _setState(state.copyWith(position: target, isCompleted: false));
     } catch (_) {
+      if (_disposed || _disposing) {
+        return;
+      }
       // 仅清本次登记的基线；挂起期间后续 seek 已登记的新基线保持不动。
       if (_seekBaselineOwner == seq) {
         _clearSeekBaseline();
@@ -954,6 +1077,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
     } catch (_) {
       // 某些平台不支持设置音量时保持播放不中断。
     }
+    if (_disposed || _disposing) {
+      return;
+    }
     _setState(state.copyWith(volume: normalized));
   }
 
@@ -970,6 +1096,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
     } catch (_) {
       // 某些平台不支持设置亮度时保持播放不中断。
     }
+    if (_disposed || _disposing) {
+      return;
+    }
     _setState(state.copyWith(brightness: normalized));
   }
 
@@ -980,12 +1109,18 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _subtitleUserSelected = true;
     try {
       await player.setSubtitleTrack(track);
+      if (_disposed || _disposing) {
+        return;
+      }
       if (track.id == 'no' || track.id == 'auto') {
         _setState(state.copyWith(clearCurrentSubtitleTrack: true));
       } else {
         _setState(state.copyWith(currentSubtitleTrack: track));
       }
     } catch (_) {
+      if (_disposed || _disposing) {
+        return;
+      }
       _setState(state.copyWith(notice: '字幕切换失败'));
     }
   }
@@ -1067,20 +1202,24 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   Future<void> _queueCurrentProgress({bool forceWatched = false}) async {
+    if (_disposed) {
+      return;
+    }
     await _queueProgressReport(
       position: state.position,
       watched: forceWatched || _isWatched(state.position),
     );
   }
 
+  /// 同步捕获快照并登记本地保存（第一个 await 前完成），之后再串行发送。
+  ///
+  /// 调用方须保证会话仍有效（Ref 挂载）；记录归属于本会话 config 的
+  /// serverUrl/userId/episodeId，而非发送时的当前账号。
   Future<void> _queueProgressReport({
     required Duration position,
     required bool watched,
   }) async {
-    if (_disposed && !_disposing) {
-      return;
-    }
-    if (!_hasOpened && !_disposing) {
+    if (_disposed || !_hasOpened) {
       return;
     }
     // 断点恢复确认完成前（媒体尚未定位到断点，position 为 0 或瞬态值）
@@ -1093,15 +1232,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
       return;
     }
     final now = DateTime.now().toIso8601String();
-    final authState = ref.read(authProvider);
-    final serverUrl = authState.serverUrl ?? config.serverUrl;
-    final userId = authState.user?.id ?? 0;
+    final episodeId = config.episodeId;
     final outbox = ref.read(progressOutboxProvider);
     // 立即持久化到 outbox，防止进程在网络请求期间被杀死导致进度丢失
     final record = PendingProgress(
-      serverUrl: serverUrl,
-      userId: userId,
-      episodeId: config.episodeId,
+      serverUrl: config.serverUrl,
+      userId: config.userId,
+      episodeId: episodeId,
       position: safePosition,
       watched: watched,
       updatedAt: now,
@@ -1113,15 +1250,33 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // 网络发送放入串行队列，失败时 outbox 中的记录保留
     final previous = _reportChain ?? Future<void>.value();
     final next = previous.then<void>((_) async {
+      // 发送前再次核对：会话失效、账号或服务器已变则跳过 HTTP，保留 outbox，
+      // 不借当前账号发送旧身份的记录。
+      if (!_sessionActive) {
+        return;
+      }
+      final authState = ref.read(authProvider);
+      final token = authState.token;
+      if (token == null ||
+          token.isEmpty ||
+          !_matchesSessionIdentity(authState)) {
+        return;
+      }
       try {
         await _progressApi.reportProgress(
-          config.episodeId,
+          episodeId,
           safePosition,
           watched,
+          token: token,
         );
         await outbox.removeIfMatched(record);
       } catch (_) {
         // 上报失败不打断播放或后续上报，outbox 中的记录会在下次重试。
+        return;
+      }
+      // 明确成功且会话与身份未变时，只合并确认的 true，旧 false 永不覆盖 true。
+      if (watched && _mayApplyAsyncResult() && !state.isWatched) {
+        _setState(state.copyWith(isWatched: true));
       }
     });
     _reportChain = next;
@@ -1134,17 +1289,34 @@ class PlayerNotifier extends Notifier<PlayerState> {
         position.inMilliseconds >= totalMilliseconds * 0.9;
   }
 
+  /// 显式释放。存活状态下先按 pause 同样的规则同步登记末次本地保存，
+  /// 再进入与真实 autoDispose 共用的释放 Future。
   Future<void> dispose() {
     final running = _disposeFuture;
     if (running != null) {
       return running;
     }
-    final future = _disposeInternal();
+    Future<void>? finalSave;
+    if (!_disposed && !_disposing && ref.mounted) {
+      finalSave = _queueCurrentProgress();
+    }
+    final future = _disposeInternal(finalSave);
     _disposeFuture = future;
     return future;
   }
 
-  Future<void> _disposeInternal() async {
+  /// 真实 ref.onDispose 入口：不进入会读取 state/ref 的显式保存分支。
+  Future<void> _releaseOnRefDispose() {
+    final running = _disposeFuture;
+    if (running != null) {
+      return running;
+    }
+    final future = _disposeInternal(null);
+    _disposeFuture = future;
+    return future;
+  }
+
+  Future<void> _disposeInternal(Future<void>? registeredSave) async {
     if (_disposed) {
       return;
     }
@@ -1159,23 +1331,30 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _mediaRefreshGuardTimer?.cancel();
     _mediaRefreshGuardTimer = null;
     _clearSeekBaseline();
-    for (final subscription in _subscriptions) {
-      await subscription.cancel();
-    }
+    // 同步发出全部取消，避免逐个 await 期间仍有事件投递到旧会话。
+    final cancellations = [
+      for (final subscription in _subscriptions) subscription.cancel(),
+    ];
     _subscriptions.clear();
-
-    if (_hasOpened && shouldQueueProgress(state.position.inSeconds)) {
-      await _queueCurrentProgress();
-    }
-    final reportChain = _reportChain;
-    if (reportChain != null) {
-      await reportChain;
+    try {
+      await Future.wait(cancellations);
+    } catch (_) {
+      // 订阅取消失败不影响后续原生资源释放。
     }
 
+    // 原生资源释放不依赖网络 ACK 或手动标记返回。
     try {
       await player.dispose();
     } catch (_) {
       // 释放失败也不能阻塞页面退出。
+    }
+    // 已登记的本地保存继续完成（不读取 state/ref）。
+    if (registeredSave != null) {
+      try {
+        await registeredSave;
+      } catch (_) {
+        // 本地保存失败不影响释放。
+      }
     }
     if (_brightnessChanged) {
       try {
@@ -1191,6 +1370,15 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (!_disposed) {
       state = next;
     }
+  }
+}
+
+/// 与 ApiClient.configure 一致的 `<serverUrl>/api/`；地址非法时返回 null。
+String? _apiBaseUrlFor(String serverUrl) {
+  try {
+    return '${ApiClient.normalizeServerUrl(serverUrl)}/api/';
+  } on FormatException {
+    return null;
   }
 }
 

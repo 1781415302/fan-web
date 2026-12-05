@@ -41,7 +41,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   PlayerNotifier? _notifier;
   String? _boundServerUrl;
   String? _boundToken;
-  final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
+  int? _boundUserId;
+  // Video key 随 PlayerConfig 与原生 VideoController 身份更换，避免同一 VideoState 只换 controller。
+  GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
+  PlayerConfig? _videoKeyConfig;
+  VideoController? _videoKeyController;
   Timer? _controlsTimer;
   Timer? _hintTimer;
   bool _controlsVisible = true;
@@ -68,7 +72,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _initialControlsHideScheduled = false;
   DateTime? _controlsShownAt;
   EdgeInsets? _requestedSubtitlePadding;
-  List<Episode> _episodes = const [];
+  // 页内选择的当前集；为 null 时以页面进入参数为准。
+  Episode? _selectedEpisode;
+  // 页面持有的集数列表快照：上一/下一集与选集面板共用。
+  final ValueNotifier<({_EpisodeListStatus status, List<Episode> items})>
+  _episodeList =
+      ValueNotifier<({_EpisodeListStatus status, List<Episode> items})>((
+        status: _EpisodeListStatus.loading,
+        items: const <Episode>[],
+      ));
+  // 列表身份 (serverUrl, userId, animeId)；无有效登录时为 null。
+  (String, int, int)? _listIdentity;
+  // 当前快照所属身份：与 _listIdentity 不一致时快照不可见。
+  (String, int, int)? _publishedListIdentity;
+  // 已主动加载过的身份：不变身份的首次进入只加载一次。
+  (String, int, int)? _requestedListIdentity;
+  int _listGeneration = 0;
+  bool _listLoading = false;
+  bool _listSyncScheduled = false;
+  // 选集面板打开中：控制层不得自动隐藏。
+  bool _pickerOpen = false;
+  // 页内换集同步门闩；_switchSerial 用于作废迟到的切换。
+  bool _switching = false;
+  int _switchSerial = 0;
   // 仅表示应用处于 resumed（可接受输入）；不据此暂停播放。
   bool _inputFocused = true;
   // 本页通过 onBoostStart 拿到的当前临时倍速句柄，用于打开菜单/切集等前结束。
@@ -89,11 +115,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        unawaited(_loadEpisodes());
-      }
-    });
   }
 
   @override
@@ -103,12 +124,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         oldWidget.episodeId != widget.episodeId ||
         oldWidget.animeTitle != widget.animeTitle ||
         oldWidget.episodeNumber != widget.episodeNumber) {
+      // 入参改番或改 episodeId 时重置本地选择，采用新参数。
+      if (oldWidget.animeId != widget.animeId ||
+          oldWidget.episodeId != widget.episodeId) {
+        _selectedEpisode = null;
+      }
       // 配置重绑处于 widget 更新阶段：只同步失效本地句柄，旧句柄延后结束。
       _endActiveBoostAfterFrame();
       _bindConfig();
-    }
-    if (oldWidget.animeId != widget.animeId) {
-      unawaited(_loadEpisodes());
     }
   }
 
@@ -119,50 +142,159 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final userId = authState.user?.id;
     _boundServerUrl = serverUrl;
     _boundToken = token;
-    if (serverUrl != null &&
+    _boundUserId = userId;
+    final valid =
+        serverUrl != null &&
         serverUrl.isNotEmpty &&
         token != null &&
         token.isNotEmpty &&
         userId != null &&
-        userId > 0) {
+        userId > 0;
+    final identity = valid ? (serverUrl, userId, widget.animeId) : null;
+    if (identity != _listIdentity) {
+      // 服务器/账号/番剧切换：旧列表与旧选择立即不可见，作废未完成的加载。
+      _listIdentity = identity;
+      _listGeneration++;
+      _listLoading = false;
+      _selectedEpisode = null;
+      _scheduleEpisodeListSync();
+    }
+    final previous = _config;
+    if (valid) {
+      final selected = _selectedEpisode;
       _config = PlayerConfig(
         animeId: widget.animeId,
-        episodeId: widget.episodeId,
+        episodeId: selected?.id ?? widget.episodeId,
         userId: userId,
         serverUrl: serverUrl,
         token: token,
         animeTitle: widget.animeTitle,
-        episodeNumber: widget.episodeNumber,
+        episodeNumber: selected?.epNumber ?? widget.episodeNumber,
       );
     } else {
       _config = null;
     }
-  }
-
-  Future<void> _loadEpisodes() async {
-    try {
-      final episodes = await ref
-          .read(animeApiProvider)
-          .listEpisodes(widget.animeId);
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _episodes = episodes;
-      });
-    } catch (error) {
-      debugPrint('加载集数列表失败: $error');
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _episodes = const [];
-      });
+    if (previous != _config) {
+      _resetSessionUi();
     }
   }
 
-  Episode? get _nextEpisode => nextEpisodeOf(_episodes, widget.episodeId);
-  Episode? get _prevEpisode => prevEpisodeOf(_episodes, widget.episodeId);
+  /// 会话重绑：重置首个控制层隐藏标记、取消旧手势提示定时器并清除旧提示，
+  /// 旧会话的计时回调不得在新集重排控制层。
+  void _resetSessionUi() {
+    _initialControlsHideScheduled = false;
+    _cancelControlsHide();
+    _controlsShownAt = null;
+    _controlsVisible = true;
+    _hintTimer?.cancel();
+    _hintTimer = null;
+    _gestureHint = null;
+    _gestureHintIcon = null;
+    _requestedSubtitlePadding = null;
+    _sliderDragging = false;
+    _panGestureStarted = false;
+    _gestureAxis = null;
+    _dragIntentRevision = null;
+    _sliderIntentRevision = null;
+  }
+
+  /// 依赖变化引发的列表加载调度到帧后，避免构建中写状态。
+  void _scheduleEpisodeListSync() {
+    if (_listSyncScheduled) {
+      return;
+    }
+    _listSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _listSyncScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      _syncEpisodeList();
+    });
+  }
+
+  void _syncEpisodeList() {
+    final identity = _listIdentity;
+    if (identity == null) {
+      // 无有效身份：禁用列表。
+      _publishEpisodeList(null, _EpisodeListStatus.loading, const <Episode>[]);
+      return;
+    }
+    if (_requestedListIdentity == identity) {
+      return;
+    }
+    _requestedListIdentity = identity;
+    unawaited(_loadEpisodes());
+  }
+
+  void _publishEpisodeList(
+    (String, int, int)? identity,
+    _EpisodeListStatus status,
+    List<Episode> items,
+  ) {
+    _publishedListIdentity = identity;
+    _episodeList.value = (status: status, items: items);
+  }
+
+  /// 按当前身份加载集数；同一身份一次只允许一个请求在途。
+  Future<void> _loadEpisodes() async {
+    final identity = _listIdentity;
+    if (identity == null || _listLoading) {
+      return;
+    }
+    final generation = _listGeneration;
+    final animeId = identity.$3;
+    _listLoading = true;
+    _publishEpisodeList(
+      identity,
+      _EpisodeListStatus.loading,
+      const <Episode>[],
+    );
+    try {
+      final episodes = await ref.read(animeApiProvider).listEpisodes(animeId);
+      if (!mounted || generation != _listGeneration) {
+        return;
+      }
+      _listLoading = false;
+      _publishEpisodeList(
+        identity,
+        _EpisodeListStatus.ready,
+        _normalizeEpisodes(episodes, animeId),
+      );
+    } catch (error) {
+      debugPrint('加载集数列表失败: $error');
+      if (!mounted || generation != _listGeneration) {
+        return;
+      }
+      _listLoading = false;
+      _publishEpisodeList(
+        identity,
+        _EpisodeListStatus.failed,
+        const <Episode>[],
+      );
+    }
+  }
+
+  /// 当前身份下可见的列表快照；身份不一致时视为加载中且无条目。
+  ({_EpisodeListStatus status, List<Episode> items}) get _visibleEpisodeList {
+    final identity = _listIdentity;
+    if (identity == null || _publishedListIdentity != identity) {
+      return (status: _EpisodeListStatus.loading, items: const <Episode>[]);
+    }
+    return _episodeList.value;
+  }
+
+  List<Episode> get _readyEpisodes {
+    final snapshot = _visibleEpisodeList;
+    return snapshot.status == _EpisodeListStatus.ready
+        ? snapshot.items
+        : const <Episode>[];
+  }
+
+  int get _currentEpisodeId => _config?.episodeId ?? widget.episodeId;
+
+  Episode? get _nextEpisode => nextEpisodeOf(_readyEpisodes, _currentEpisodeId);
+  Episode? get _prevEpisode => prevEpisodeOf(_readyEpisodes, _currentEpisodeId);
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState lifecycleState) {
@@ -209,7 +341,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Widget build(BuildContext context) {
     final authState = ref.watch(authProvider);
     if (authState.serverUrl != _boundServerUrl ||
-        authState.token != _boundToken) {
+        authState.token != _boundToken ||
+        authState.user?.id != _boundUserId) {
       _bindConfig();
     }
     final config = _config;
@@ -221,14 +354,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final playerState = ref.watch(provider);
     final notifier = ref.read(provider.notifier);
     _notifier = notifier;
+    if (!identical(_videoKeyController, notifier.videoController) ||
+        _videoKeyConfig != config) {
+      // 新会话换新 Video key；字幕 padding 缓存同一边界失效。
+      _videoKey = GlobalKey<VideoState>();
+      _videoKeyController = notifier.videoController;
+      _videoKeyConfig = config;
+      _requestedSubtitlePadding = null;
+    }
     ref.listen<PlayerState>(provider, (previous, next) {
-      _maybeScheduleInitialControlsHide(next);
+      _maybeScheduleInitialControlsHide(next, notifier);
       final notice = next.notice;
       if (notice != null && notice.isNotEmpty) {
         notifier.consumeNotice();
         if (mounted) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) {
+            if (!mounted || !identical(notifier, _notifier)) {
               return;
             }
             ScaffoldMessenger.of(context)
@@ -246,7 +387,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return;
       }
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) {
+        if (!mounted || !identical(notifier, _notifier)) {
           return;
         }
         ScaffoldMessenger.of(context)
@@ -256,7 +397,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           );
       });
     });
-    _maybeScheduleInitialControlsHide(playerState);
+    _maybeScheduleInitialControlsHide(playerState, notifier);
 
     final isLandscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
@@ -347,10 +488,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       ),
       child: PlayerGestureSurface(
         sessionIdentity: notifier,
-        enabled: _inputFocused && !_isExiting,
+        enabled: _inputFocused && !_isExiting && !_switching,
         boostEnabled:
             _inputFocused &&
             !_isExiting &&
+            !_switching &&
             playerState.isPlaying &&
             !playerState.isLoading &&
             !playerState.isRestoring &&
@@ -365,7 +507,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         onTap: _toggleControls,
         onDoubleTap: () {
           final notifier = _notifier;
-          if (notifier == null) {
+          if (notifier == null || _switching) {
             return;
           }
           unawaited(_togglePlayback(notifier));
@@ -484,6 +626,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     ),
                     _buildPlaybackRateButton(playerState, notifier),
                     IconButton(
+                      key: const Key('player-episode-picker'),
+                      tooltip: '选集',
+                      onPressed: _isExiting || _switching
+                          ? null
+                          : () => unawaited(_showEpisodePicker(notifier)),
+                      icon: const Icon(Icons.playlist_play),
+                      color: Colors.white,
+                    ),
+                    _buildMarkWatchedButton(playerState, notifier),
+                    IconButton(
                       tooltip: '字幕',
                       onPressed: playerState.subtitleTracks.isEmpty
                           ? null
@@ -551,65 +703,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     Stack(
                       alignment: Alignment.center,
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            if (_prevEpisode != null)
-                              SizedBox.square(
-                                dimension: playButtonSize,
-                                child: IconButton(
-                                  tooltip: '上一集',
-                                  onPressed: () => unawaited(
-                                    _openAdjacentEpisode(
-                                      notifier,
-                                      _prevEpisode!,
-                                    ),
-                                  ),
-                                  icon: Icon(
-                                    Icons.skip_previous,
-                                    size: isLandscape ? 26 : 30,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                            SizedBox.square(
-                              dimension: playButtonSize,
-                              child: IconButton.filled(
-                                tooltip: playerState.isPlaying ? '暂停' : '播放',
-                                onPressed: playerState.error == null
-                                    ? () => unawaited(_togglePlayback(notifier))
-                                    : null,
-                                icon: Icon(
-                                  playerState.isPlaying
-                                      ? Icons.pause
-                                      : Icons.play_arrow,
-                                  size: isLandscape ? 26 : 30,
-                                ),
-                                style: IconButton.styleFrom(
-                                  backgroundColor: AppTheme.accent,
-                                  foregroundColor: AppTheme.background,
-                                ),
-                              ),
-                            ),
-                            if (_nextEpisode != null)
-                              SizedBox.square(
-                                dimension: playButtonSize,
-                                child: IconButton(
-                                  tooltip: '下一集',
-                                  onPressed: () => unawaited(
-                                    _openAdjacentEpisode(
-                                      notifier,
-                                      _nextEpisode!,
-                                    ),
-                                  ),
-                                  icon: Icon(
-                                    Icons.skip_next,
-                                    size: isLandscape ? 26 : 30,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                          ],
+                        ValueListenableBuilder<
+                          ({_EpisodeListStatus status, List<Episode> items})
+                        >(
+                          valueListenable: _episodeList,
+                          builder: (context, _, _) => _buildPlaybackButtons(
+                            playerState,
+                            notifier,
+                            playButtonSize: playButtonSize,
+                            isLandscape: isLandscape,
+                          ),
                         ),
                         Align(
                           alignment: Alignment.centerRight,
@@ -627,11 +730,112 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
+  /// 上一集/播放/下一集按钮簇；上一/下一集来自共用列表快照。
+  Widget _buildPlaybackButtons(
+    PlayerState playerState,
+    PlayerNotifier notifier, {
+    required double playButtonSize,
+    required bool isLandscape,
+  }) {
+    final prevEpisode = _prevEpisode;
+    final nextEpisode = _nextEpisode;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (prevEpisode != null)
+          SizedBox.square(
+            dimension: playButtonSize,
+            child: IconButton(
+              tooltip: '上一集',
+              onPressed: _switching
+                  ? null
+                  : () => unawaited(_switchEpisode(notifier, prevEpisode)),
+              icon: Icon(
+                Icons.skip_previous,
+                size: isLandscape ? 26 : 30,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        SizedBox.square(
+          dimension: playButtonSize,
+          child: IconButton.filled(
+            tooltip: playerState.isPlaying ? '暂停' : '播放',
+            onPressed: playerState.error == null && !_switching
+                ? () => unawaited(_togglePlayback(notifier))
+                : null,
+            icon: Icon(
+              playerState.isPlaying ? Icons.pause : Icons.play_arrow,
+              size: isLandscape ? 26 : 30,
+            ),
+            style: IconButton.styleFrom(
+              backgroundColor: AppTheme.accent,
+              foregroundColor: AppTheme.background,
+            ),
+          ),
+        ),
+        if (nextEpisode != null)
+          SizedBox.square(
+            dimension: playButtonSize,
+            child: IconButton(
+              tooltip: '下一集',
+              onPressed: _switching
+                  ? null
+                  : () => unawaited(_switchEpisode(notifier, nextEpisode)),
+              icon: Icon(
+                Icons.skip_next,
+                size: isLandscape ? 26 : 30,
+                color: Colors.white,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// 顶栏「标为已看完」入口：不触碰播放器，状态完全来自当前会话。
+  Widget _buildMarkWatchedButton(
+    PlayerState playerState,
+    PlayerNotifier notifier,
+  ) {
+    final String label;
+    final Widget icon;
+    if (playerState.isMarkingWatched) {
+      label = '标记中…';
+      icon = const SizedBox.square(
+        dimension: 20,
+        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+      );
+    } else if (playerState.isWatched) {
+      label = '已看完';
+      icon = const Icon(Icons.check_circle, color: AppTheme.accent);
+    } else {
+      label = '标为已看完';
+      icon = const Icon(Icons.check_circle_outline);
+    }
+    final enabled = playerState.canMarkWatched && !_switching && !_isExiting;
+    return IconButton(
+      key: const Key('player-mark-watched'),
+      tooltip: label,
+      onPressed: enabled ? () => _markCurrentEpisodeWatched(notifier) : null,
+      icon: icon,
+      color: Colors.white,
+      disabledColor: playerState.isWatched ? AppTheme.accent : Colors.white38,
+    );
+  }
+
+  void _markCurrentEpisodeWatched(PlayerNotifier notifier) {
+    if (_isExiting || _switching || !identical(notifier, _notifier)) {
+      return;
+    }
+    unawaited(notifier.markCurrentEpisodeWatched());
+  }
+
   Widget _buildSkipForwardButton(
     PlayerNotifier notifier,
     PlayerState playerState,
   ) {
-    final enabled = playerState.canSeekRelative;
+    final enabled = playerState.canSeekRelative && !_switching;
     final color = enabled ? Colors.white : Colors.white38;
     return Tooltip(
       message: '快进 1 分 20 秒',
@@ -674,7 +878,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 一键快进 [skipForwardStep]；连点由 Provider 的 seek 基线累加。
   void _skipForward(PlayerNotifier notifier) {
-    if (_isExiting || _sliderDragging || _panGestureStarted) {
+    if (_isExiting || _switching || _sliderDragging || _panGestureStarted) {
       return;
     }
     _endActiveBoost();
@@ -711,6 +915,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         ? _sliderPosition.inMilliseconds / 1000
         : playerState.position.inMilliseconds / 1000;
     final value = position.clamp(0.0, maximum).toDouble();
+    // 换集等待或退出期间禁用新的拖动。
+    final seekable =
+        playerState.duration > Duration.zero && !_switching && !_isExiting;
     return SliderTheme(
       data: SliderTheme.of(context).copyWith(
         trackHeight: 3,
@@ -728,7 +935,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           min: 0,
           max: maximum,
           value: value,
-          onChangeStart: playerState.duration <= Duration.zero
+          onChangeStart: !seekable
               ? null
               : (_) {
                   _endActiveBoost();
@@ -743,7 +950,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   _showControls();
                   setState(() {});
                 },
-          onChanged: playerState.duration <= Duration.zero
+          onChanged: !seekable
               ? null
               : (value) {
                   setState(() {
@@ -752,7 +959,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     );
                   });
                 },
-          onChangeEnd: playerState.duration <= Duration.zero
+          onChangeEnd: !seekable
               ? null
               : (value) {
                   final target = Duration(milliseconds: (value * 1000).round());
@@ -859,10 +1066,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Future<void> _togglePlayback(PlayerNotifier notifier) async {
+    if (_switching || _isExiting) {
+      return;
+    }
     if (notifier.currentState.isPlaying) {
       await notifier.pause();
     } else {
       await notifier.play();
+    }
+    if (!identical(notifier, _notifier)) {
+      return;
     }
     _showControls();
   }
@@ -898,7 +1111,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _scheduleControlsHide() {
-    if (!mounted || !_controlsVisible || _isExiting) {
+    // 选集面板打开或切换中不得隐藏控制层。
+    if (!mounted ||
+        !_controlsVisible ||
+        _isExiting ||
+        _pickerOpen ||
+        _switching) {
       return;
     }
     final generation = ++_controlsHideGeneration;
@@ -908,6 +1126,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _controlsTimer = Timer(_controlsAutoHideDelay, () {
       if (!mounted ||
           !_controlsVisible ||
+          _pickerOpen ||
+          _switching ||
           generation != _controlsHideGeneration ||
           shownAt != _controlsShownAt) {
         return;
@@ -920,15 +1140,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
-  void _maybeScheduleInitialControlsHide(PlayerState playerState) {
-    if (_initialControlsHideScheduled ||
+  void _maybeScheduleInitialControlsHide(
+    PlayerState playerState,
+    PlayerNotifier notifier,
+  ) {
+    if (!identical(notifier, _notifier) ||
+        _initialControlsHideScheduled ||
         playerState.isLoading ||
         playerState.error != null) {
       return;
     }
     _initialControlsHideScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _controlsVisible) {
+      if (mounted && _controlsVisible && identical(notifier, _notifier)) {
         _scheduleControlsHide();
       }
     });
@@ -939,11 +1163,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _requestedSubtitlePadding = padding;
+    // 帧回调只更新其捕获的当前 Video。
+    final videoKey = _videoKey;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _requestedSubtitlePadding != padding) {
+      if (!mounted ||
+          _requestedSubtitlePadding != padding ||
+          !identical(videoKey, _videoKey)) {
         return;
       }
-      _videoKey.currentState?.setSubtitleViewPadding(
+      videoKey.currentState?.setSubtitleViewPadding(
         padding,
         duration: const Duration(milliseconds: 180),
       );
@@ -952,7 +1180,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _onPanStart(DragStartDetails details) {
     final notifier = _notifier;
-    if (notifier == null) {
+    if (notifier == null || _switching || _isExiting) {
       return;
     }
     _panGestureStarted = true;
@@ -1074,6 +1302,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (wasPlaying && intentRevision != null) {
       await notifier.play(expectedIntentRevision: intentRevision);
     }
+    // 旧会话的拖动收尾不得在新集重排控制层。
+    if (!identical(notifier, _notifier)) {
+      return;
+    }
     _scheduleControlsHide();
   }
 
@@ -1086,6 +1318,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     await notifier.seek(target);
     if (wasPlaying && intentRevision != null) {
       await notifier.play(expectedIntentRevision: intentRevision);
+    }
+    if (!identical(notifier, _notifier)) {
+      return;
     }
     _showControls();
   }
@@ -1247,28 +1482,269 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  Future<void> _openAdjacentEpisode(
-    PlayerNotifier notifier,
-    Episode episode,
-  ) async {
+  /// 本页是否可接受新的选集动作：活动会话、未退出/切换、已聚焦且无拖动。
+  bool _canAcceptEpisodeAction(PlayerNotifier notifier) {
+    return mounted &&
+        !_isExiting &&
+        !_switching &&
+        _inputFocused &&
+        !_sliderDragging &&
+        !_panGestureStarted &&
+        identical(notifier, _notifier);
+  }
+
+  /// 页内选集面板；返回值为 episode ID，取消为 null。
+  Future<void> _showEpisodePicker(PlayerNotifier notifier) async {
+    if (_pickerOpen || !_canAcceptEpisodeAction(notifier)) {
+      return;
+    }
     _endActiveBoost();
-    await notifier.pauseAndReport();
+    _showControls();
+    _cancelControlsHide();
+    _pickerOpen = true;
+    final identity = _listIdentity;
+    final currentId = _currentEpisodeId;
+    int? selectedId;
+    try {
+      selectedId = await showModalBottomSheet<int>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        backgroundColor: AppTheme.muted,
+        showDragHandle: true,
+        builder: (sheetContext) {
+          return ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.92,
+            ),
+            child: SafeArea(
+              top: false,
+              child:
+                  ValueListenableBuilder<
+                    ({_EpisodeListStatus status, List<Episode> items})
+                  >(
+                    valueListenable: _episodeList,
+                    builder: (context, _, _) => _buildEpisodePickerBody(
+                      sheetContext,
+                      currentId: currentId,
+                      identity: identity,
+                    ),
+                  ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _pickerOpen = false;
+    }
     if (!mounted) {
       return;
     }
-    context.goNamed(
-      'watch',
-      pathParameters: {'id': '${widget.animeId}', 'epId': '${episode.id}'},
-      extra: PlayerLaunchInfo(
-        animeTitle: _config?.animeTitle ?? widget.animeTitle,
-        episodeNumber: episode.epNumber,
-      ),
+    Episode? target;
+    if (selectedId != null &&
+        selectedId != currentId &&
+        identity == _listIdentity &&
+        _canAcceptEpisodeAction(notifier)) {
+      for (final episode in _readyEpisodes) {
+        if (episode.id == selectedId) {
+          target = episode;
+          break;
+        }
+      }
+    }
+    if (target == null) {
+      // 取消、选回当前集、未知 ID 或面板结果已失效：恢复控制层隐藏机制。
+      _scheduleControlsHide();
+      return;
+    }
+    await _switchEpisode(notifier, target);
+  }
+
+  Widget _buildEpisodePickerBody(
+    BuildContext sheetContext, {
+    required int currentId,
+    required (String, int, int)? identity,
+  }) {
+    final snapshot = identity == _listIdentity
+        ? _visibleEpisodeList
+        : (status: _EpisodeListStatus.failed, items: const <Episode>[]);
+    final Widget body;
+    switch (snapshot.status) {
+      case _EpisodeListStatus.loading:
+        body = const Padding(
+          padding: EdgeInsets.symmetric(vertical: 32),
+          child: Center(
+            child: CircularProgressIndicator(color: AppTheme.accent),
+          ),
+        );
+      case _EpisodeListStatus.failed:
+        body = Padding(
+          padding: const EdgeInsets.symmetric(vertical: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                '加载集数失败',
+                style: TextStyle(color: AppTheme.foreground),
+              ),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: identity == _listIdentity
+                    ? () => unawaited(_loadEpisodes())
+                    : null,
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+        );
+      case _EpisodeListStatus.ready:
+        if (snapshot.items.isEmpty) {
+          body = const Padding(
+            padding: EdgeInsets.symmetric(vertical: 32),
+            child: Center(
+              child: Text(
+                '暂无可选集数',
+                style: TextStyle(color: AppTheme.foreground),
+              ),
+            ),
+          );
+        } else {
+          body = ListView.builder(
+            shrinkWrap: true,
+            padding: const EdgeInsets.only(bottom: 12),
+            itemCount: snapshot.items.length,
+            itemBuilder: (context, index) {
+              final episode = snapshot.items[index];
+              final current = episode.id == currentId;
+              final title = episode.title.trim();
+              return ListTile(
+                key: Key('player-episode-option-${episode.id}'),
+                selected: current,
+                selectedColor: AppTheme.accent,
+                textColor: AppTheme.foreground,
+                title: Text(
+                  '第${episode.epNumber}话',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: title.isEmpty
+                    ? null
+                    : Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: current
+                    ? const Text('当前', style: TextStyle(color: AppTheme.accent))
+                    : null,
+                // 点击当前集只关闭面板。
+                onTap: () =>
+                    Navigator.of(sheetContext).pop(current ? null : episode.id),
+              );
+            },
+          );
+        }
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 8, 4),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '选集',
+                  style: TextStyle(
+                    color: AppTheme.foreground,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '刷新集数',
+                onPressed:
+                    identity == _listIdentity &&
+                        snapshot.status != _EpisodeListStatus.loading
+                    ? () => unawaited(_loadEpisodes())
+                    : null,
+                icon: const Icon(Icons.refresh),
+              ),
+              IconButton(
+                tooltip: '关闭',
+                onPressed: () => Navigator.of(sheetContext).pop(),
+                icon: const Icon(Icons.close),
+              ),
+            ],
+          ),
+        ),
+        Flexible(child: body),
+      ],
     );
+  }
+
+  /// 上一集、下一集与面板共用的页内换集入口，消费可预期的异步异常。
+  Future<void> _switchEpisode(PlayerNotifier notifier, Episode episode) async {
+    // 同步门闩：核对页、列表、账号、当前 notifier 与目标。
+    if (!_canAcceptEpisodeAction(notifier)) {
+      return;
+    }
+    final config = _config;
+    final identity = _listIdentity;
+    if (config == null ||
+        identity == null ||
+        episode.animeId != widget.animeId ||
+        episode.id <= 0 ||
+        episode.id == config.episodeId ||
+        !_readyEpisodes.any((item) => identical(item, episode))) {
+      return;
+    }
+    final serial = ++_switchSerial;
+    _switching = true;
+    _endActiveBoost();
+    _cancelControlsHide();
+    setState(() {});
+    try {
+      await notifier.pauseAndReport();
+    } catch (error) {
+      debugPrint('切换集数时暂停失败: $error');
+      if (!mounted || serial != _switchSerial) {
+        return;
+      }
+      // 保持原集、释放门闩、提示重试，不强制恢复播放。
+      setState(() {
+        _switching = false;
+      });
+      if (!_isExiting) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(content: Text('切换失败，请重试')));
+        _scheduleControlsHide();
+      }
+      return;
+    }
+    if (!mounted || serial != _switchSerial) {
+      return;
+    }
+    if (_isExiting ||
+        !identical(notifier, _notifier) ||
+        identity != _listIdentity ||
+        _config != config ||
+        !_readyEpisodes.any((item) => item.id == episode.id)) {
+      // 退出或身份/列表已变化：本次切换作废。
+      setState(() {
+        _switching = false;
+      });
+      return;
+    }
+    setState(() {
+      _selectedEpisode = episode;
+      _switching = false;
+      _bindConfig();
+    });
   }
 
   String get _playerTitle {
     final title = _config?.animeTitle?.trim() ?? '';
-    final episode = _config?.episodeNumber ?? widget.episodeId;
+    final episode = _config?.episodeNumber ?? _currentEpisodeId;
     return title.isEmpty ? '第$episode话' : '$title  第$episode话';
   }
 
@@ -1276,8 +1752,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _activeBoost = null;
+    _switchSerial++;
+    _listGeneration++;
     _cancelControlsHide();
     _hintTimer?.cancel();
+    _episodeList.dispose();
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     super.dispose();
   }
@@ -1329,6 +1808,24 @@ class _PlayerUnavailableScreen extends StatelessWidget {
 }
 
 enum _GestureAxis { horizontal, vertical }
+
+/// 集数列表快照的三态。
+enum _EpisodeListStatus { loading, ready, failed }
+
+/// 保留服务端顺序，忽略非本番或 ID 非正的行，同 ID 去重保留首次。
+List<Episode> _normalizeEpisodes(List<Episode> episodes, int animeId) {
+  final seen = <int>{};
+  final result = <Episode>[];
+  for (final episode in episodes) {
+    if (episode.animeId != animeId || episode.id <= 0) {
+      continue;
+    }
+    if (seen.add(episode.id)) {
+      result.add(episode);
+    }
+  }
+  return List<Episode>.unmodifiable(result);
+}
 
 String _subtitleName(SubtitleTrack track) {
   final title = track.title?.trim() ?? '';
