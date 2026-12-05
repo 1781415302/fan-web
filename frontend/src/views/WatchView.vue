@@ -3,7 +3,7 @@ import Artplayer from 'artplayer'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { ApiError } from '../api'
+import { ApiError, TOKEN_STORAGE_KEY } from '../api'
 import {
   getStreamUrl,
   getSubtitleTracks,
@@ -138,6 +138,10 @@ function startProgressTimer() {
   }, 10_000)
 }
 
+function currentSessionToken() {
+  return window.localStorage.getItem(TOKEN_STORAGE_KEY)
+}
+
 function updateProgressState(id: number, position: number, watched: boolean) {
   const next = new Map(progressByEpisode.value)
   next.set(id, {
@@ -159,9 +163,13 @@ function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched
 // 所有进度保存（含销毁时的最终保存）都经同一串行队列，保证同一集不会乱序覆盖。
 // serial 为发起保存时所属的加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
 function enqueueProgressReport(episode: Episode, position: number, watched: boolean, serial: number) {
+  // 入队时记录登录凭据（与 api 请求拦截器同源）：排队期间若账号已切换/登出，
+  // 丢弃这次保存，不发请求也不写 UI，避免把旧账号的断点或已看写到新账号。
+  const sessionToken = currentSessionToken()
   reportChain = reportChain
     .catch(() => undefined)
     .then(async () => {
+      if (currentSessionToken() !== sessionToken) return
       try {
         await reportProgress(episode.id, position, watched)
         if (unmounted) return

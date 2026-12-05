@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
-import { ApiError } from '../api'
+import { ApiError, TOKEN_STORAGE_KEY } from '../api'
 import WatchView from './WatchView.vue'
 
 const mocks = vi.hoisted(() => ({
@@ -767,6 +767,110 @@ describe('WatchView manual watched', () => {
     expect(progressMap(wrapper).has(3)).toBe(false)
     expect(wrapper.find('.watch-meta').text()).toContain('已观看 0/2')
     wrapper.unmount()
+  })
+
+  describe('session binding of queued saves', () => {
+    // 记录每次真正发出请求时拦截器会读到的登录凭据（与 api/index.ts 的 request 拦截器同源）。
+    function recordTokens() {
+      const sent: Array<{ args: unknown[]; token: string | null }> = []
+      return {
+        sent,
+        impl: (...args: unknown[]) => {
+          sent.push({ args, token: localStorage.getItem(TOKEN_STORAGE_KEY) })
+          return Promise.resolve()
+        },
+      }
+    }
+
+    it('drops the queued final save on destroy when the session changed while it waited', async () => {
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+      const wrapper = mountWatch()
+      await flushPromises()
+      const first = deferred<void>()
+      const recorder = recordTokens()
+      setPlayback(30, 1000)
+      mocks.reportProgress.mockImplementationOnce((...args: unknown[]) => {
+        recorder.sent.push({ args, token: localStorage.getItem(TOKEN_STORAGE_KEY) })
+        return first.promise
+      })
+      mocks.lastPlayer!.emit('video:pause')
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+
+      setPlayback(950, 1000)
+      mocks.reportProgress.mockImplementation(recorder.impl)
+      await switchRoute('7') // 销毁时的最终保存入队（凭据 A），仍在等 30 秒那条
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      first.resolve()
+      await flushPromises()
+
+      // 不得用账号 B 的凭据发出旧账号的断点/已看
+      expect(recorder.sent.map((item) => item.token)).toEqual(['token-A'])
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+      expect(episodeRowState(wrapper, 0)).toBe('未看')
+      expect(progressMap(wrapper).has(3)).toBe(false)
+      expect(wrapper.find('.progress-error').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('drops a queued periodic save when the session changed while it waited', async () => {
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+      const wrapper = mountWatch()
+      await flushPromises()
+      const first = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => first.promise)
+      setPlayback(30, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+
+      setPlayback(50, 1000)
+      mocks.lastPlayer!.emit('video:pause') // 排在队列里，凭据 A
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      first.resolve()
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+      // 已发出的 30 秒保存按其自身结果落地，排队的 50 秒被丢弃
+      expect(progressMap(wrapper).get(3)?.position).toBe(30)
+      wrapper.unmount()
+    })
+
+    it('drops a queued save after logout clears the credential, without UI writes', async () => {
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+      const wrapper = mountWatch()
+      await flushPromises()
+      const first = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => first.promise)
+      setPlayback(30, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+      setPlayback(50, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      localStorage.removeItem(TOKEN_STORAGE_KEY)
+      first.reject(new ApiError(5000, 'save failed'))
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+    })
+
+    it('still sends queued saves when the session is unchanged', async () => {
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+      const wrapper = mountWatch()
+      await flushPromises()
+      const first = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => first.promise)
+      setPlayback(30, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+      setPlayback(950, 1000)
+      await switchRoute('7')
+      first.resolve()
+      await flushPromises()
+      expect(mocks.reportProgress.mock.calls.map((call) => call.slice(0, 3))).toEqual([
+        [3, 30, false],
+        [3, 950, true],
+      ])
+      expect(episodeRowState(wrapper, 0)).toBe('已看')
+      wrapper.unmount()
+    })
   })
 
   it('stops UI writes after unmount and swallows late results', async () => {
