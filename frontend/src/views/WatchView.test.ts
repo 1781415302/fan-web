@@ -681,6 +681,94 @@ describe('WatchView manual watched', () => {
     wrapper.unmount()
   })
 
+  function setPlayback(currentTime: number, duration: number) {
+    const player = mocks.lastPlayer as unknown as { currentTime: number; duration: number }
+    player.currentTime = currentTime
+    player.duration = duration
+  }
+
+  it('serializes the final save on destroy behind a pending earlier save of the same episode', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const first = deferred<void>()
+    setPlayback(30, 1000)
+    mocks.reportProgress.mockImplementationOnce(() => first.promise)
+    mocks.lastPlayer!.emit('video:pause')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+
+    // 销毁时的最终保存（75 秒）不得越过尚未完成的 30 秒保存
+    setPlayback(75, 1000)
+    await switchRoute('7')
+    expect(mocks.reportProgress.mock.calls.map((call) => call.slice(0, 2))).toEqual([[3, 30]])
+
+    first.resolve()
+    await flushPromises()
+    expect(mocks.reportProgress.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+      [3, 30],
+      [3, 75],
+    ])
+    wrapper.unmount()
+  })
+
+  it('still sends the final save on destroy after a failed earlier save', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const first = deferred<void>()
+    setPlayback(30, 1000)
+    mocks.reportProgress.mockImplementationOnce(() => first.promise)
+    mocks.lastPlayer!.emit('video:pause')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+    setPlayback(75, 1000)
+    await switchRoute('7')
+    first.reject(new ApiError(5000, 'save failed'))
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 75, false)
+    expect(wrapper.find('.progress-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('marks the previous episode watched in the list when the destroy save at 95% succeeds', async () => {
+    mocks.getAnimeProgress.mockResolvedValue([progressRow(3, 50, false)])
+    const wrapper = mountWatch()
+    await flushPromises()
+    expect(episodeRowState(wrapper, 0)).toBe('进行中')
+    setPlayback(950, 1000)
+    await switchRoute('7')
+    expect(mocks.reportProgress).toHaveBeenCalledWith(3, 950, true)
+    expect(episodeRowState(wrapper, 0)).toBe('已看')
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 1/2')
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    expect(episodeRowState(wrapper, 1)).toBe('未看')
+    expect(wrapper.find('.progress-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not show a failed destroy save on the new page nor write its position', async () => {
+    mocks.getAnimeProgress.mockResolvedValue([progressRow(3, 50, false)])
+    const wrapper = mountWatch()
+    await flushPromises()
+    setPlayback(950, 1000)
+    mocks.reportProgress.mockRejectedValueOnce(new ApiError(5000, 'save failed'))
+    await switchRoute('7')
+    expect(wrapper.find('.progress-error').exists()).toBe(false)
+    expect(episodeRowState(wrapper, 0)).toBe('进行中')
+    wrapper.unmount()
+  })
+
+  it('discards a late watched destroy save of anime A on another anime page', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const late = deferred<void>()
+    setPlayback(950, 1000)
+    mocks.reportProgress.mockImplementationOnce(() => late.promise)
+    await switchRoute('9', '2')
+    late.resolve()
+    await flushPromises()
+    expect(progressMap(wrapper).has(3)).toBe(false)
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 0/2')
+    wrapper.unmount()
+  })
+
   it('stops UI writes after unmount and swallows late results', async () => {
     const ack = deferred<void>()
     mocks.reportProgress.mockImplementationOnce(() => ack.promise)

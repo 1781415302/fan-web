@@ -61,6 +61,7 @@ let player: Artplayer | null = null
 let activeEpisode: Episode | null = null
 let progressTimer: ReturnType<typeof setInterval> | undefined
 let loadSerial = 0
+let playerSerial = 0
 let unmounted = false
 const confirmedWatchedIds = new Set<number>()
 let reportChain: Promise<void> = Promise.resolve()
@@ -149,12 +150,15 @@ function updateProgressState(id: number, position: number, watched: boolean) {
 }
 
 function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched = false) {
-  // 调用时捕获加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
-  const serial = loadSerial
   const position = Math.max(0, Math.floor(Number.isFinite(instance.currentTime) ? instance.currentTime : 0))
   const duration = Number.isFinite(instance.duration) ? instance.duration : 0
   const watched = forceWatched || (duration > 0 && position / duration >= 0.9)
+  return enqueueProgressReport(episode, position, watched, loadSerial)
+}
 
+// 所有进度保存（含销毁时的最终保存）都经同一串行队列，保证同一集不会乱序覆盖。
+// serial 为发起保存时所属的加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
+function enqueueProgressReport(episode: Episode, position: number, watched: boolean, serial: number) {
   reportChain = reportChain
     .catch(() => undefined)
     .then(async () => {
@@ -277,10 +281,11 @@ function destroyPlayer() {
   const oldPlayer = player
   const currentTime = Number.isFinite(oldPlayer.currentTime) ? oldPlayer.currentTime : 0
   if (activeEpisode && currentTime >= 1) {
-    // 卸载时仅把最后播放位置上报服务端，不再回写响应式状态，避免组件卸载后的竞态写状态。
+    // 销毁时把最后播放位置上报服务端；卸载后的响应不写响应式状态，避免竞态写状态。
     const duration = Number.isFinite(oldPlayer.duration) ? oldPlayer.duration : 0
     const watched = duration > 0 && currentTime / duration >= 0.9
-    void reportProgress(activeEpisode.id, Math.max(0, Math.floor(currentTime)), watched).catch(() => undefined)
+    // 走串行队列并沿用播放器创建时的加载序号（此时 loadSerial 已递增），按旧集响应处理。
+    void enqueueProgressReport(activeEpisode, Math.max(0, Math.floor(currentTime)), watched, playerSerial)
   }
   player = null
   activeEpisode = null
@@ -408,6 +413,7 @@ function createPlayer(episode: Episode) {
 
   player = instance
   activeEpisode = episode
+  playerSerial = loadSerial
   activeSubtitleTrack = defaultSubtitle?.track_number ?? null
   instance.playbackRate = playbackRate.value
   applySubtitleFontSize(instance)
