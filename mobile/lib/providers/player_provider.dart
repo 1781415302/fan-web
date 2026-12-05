@@ -36,6 +36,7 @@ class PlayerConfig {
   const PlayerConfig({
     required this.animeId,
     required this.episodeId,
+    required this.userId,
     required this.serverUrl,
     required this.token,
     this.animeTitle,
@@ -44,26 +45,34 @@ class PlayerConfig {
 
   final int animeId;
   final int episodeId;
+  final int userId;
   final String serverUrl;
   final String token;
   final String? animeTitle;
   final int? episodeNumber;
 
-  // 注意(P8):family 身份只由 animeId + episodeId + serverUrl 决定,
+  // 注意(P8):family 身份只由 animeId + episodeId + userId + serverUrl 决定,
   // token 为易变的一次性构造参数,不纳入 ==/hashCode,避免刷新后被误判为不同 provider 实例。
   @override
   bool operator ==(Object other) {
     return other is PlayerConfig &&
         other.animeId == animeId &&
         other.episodeId == episodeId &&
+        other.userId == userId &&
         other.serverUrl == serverUrl &&
         other.animeTitle == animeTitle &&
         other.episodeNumber == episodeNumber;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(animeId, episodeId, serverUrl, animeTitle, episodeNumber);
+  int get hashCode => Object.hash(
+    animeId,
+    episodeId,
+    userId,
+    serverUrl,
+    animeTitle,
+    episodeNumber,
+  );
 }
 
 @immutable
@@ -88,6 +97,8 @@ class PlayerState {
     this.playbackRate = 1,
     this.notice,
     this.temporaryPlaybackRate,
+    this.isWatched = false,
+    this.isMarkingWatched = false,
   });
 
   final bool isInitialized;
@@ -112,6 +123,12 @@ class PlayerState {
   /// 长按临时速率；null 表示未处于临时倍速。playbackRate 仍是正常选择。
   final double? temporaryPlaybackRate;
 
+  /// 当前集是否已由服务端确认看完（与播放完成 isCompleted 无关）。
+  final bool isWatched;
+
+  /// 手动标为已看的请求是否在途。
+  final bool isMarkingWatched;
+
   bool get isTemporaryBoosting => temporaryPlaybackRate != null;
 
   double get effectivePlaybackRate => temporaryPlaybackRate ?? playbackRate;
@@ -123,6 +140,15 @@ class PlayerState {
       !isLoading &&
       !isRestoring &&
       !isCompleted;
+
+  /// 手动「标为已看完」入口的显示资格。
+  bool get canMarkWatched =>
+      isInitialized &&
+      !isLoading &&
+      !isRestoring &&
+      error == null &&
+      !isWatched &&
+      !isMarkingWatched;
 
   PlayerState copyWith({
     bool? isInitialized,
@@ -149,6 +175,8 @@ class PlayerState {
     bool clearNotice = false,
     double? temporaryPlaybackRate,
     bool clearTemporaryPlaybackRate = false,
+    bool? isWatched,
+    bool? isMarkingWatched,
   }) {
     return PlayerState(
       isInitialized: isInitialized ?? this.isInitialized,
@@ -176,6 +204,8 @@ class PlayerState {
       temporaryPlaybackRate:
           temporaryPlaybackRate ??
           (clearTemporaryPlaybackRate ? null : this.temporaryPlaybackRate),
+      isWatched: isWatched ?? this.isWatched,
+      isMarkingWatched: isMarkingWatched ?? this.isMarkingWatched,
     );
   }
 }
@@ -838,6 +868,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   Future<void> pauseAndReport() => pause();
+
+  /// 将当前会话剧集单向标为已看。S0 仅落盘签名，实现由后续阶段完成。
+  Future<void> markCurrentEpisodeWatched() {
+    throw UnimplementedError('markCurrentEpisodeWatched 将在后续阶段实现');
+  }
 
   Future<void> seek(Duration position) async {
     if (_disposed || _disposing) {

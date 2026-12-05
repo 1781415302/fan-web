@@ -116,15 +116,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final authState = ref.read(authProvider);
     final serverUrl = authState.serverUrl;
     final token = authState.token;
+    final userId = authState.user?.id;
     _boundServerUrl = serverUrl;
     _boundToken = token;
     if (serverUrl != null &&
         serverUrl.isNotEmpty &&
         token != null &&
-        token.isNotEmpty) {
+        token.isNotEmpty &&
+        userId != null &&
+        userId > 0) {
       _config = PlayerConfig(
         animeId: widget.animeId,
         episodeId: widget.episodeId,
+        userId: userId,
         serverUrl: serverUrl,
         token: token,
         animeTitle: widget.animeTitle,

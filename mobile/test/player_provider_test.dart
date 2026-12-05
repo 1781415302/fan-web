@@ -464,6 +464,7 @@ class _Natives {
 PlayerConfig _configFor(int episodeId) => PlayerConfig(
   animeId: 1,
   episodeId: episodeId,
+  userId: 2,
   serverUrl: 'http://127.0.0.1:8080',
   token: 'tok',
 );
