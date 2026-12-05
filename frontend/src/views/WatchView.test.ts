@@ -593,6 +593,94 @@ describe('WatchView manual watched', () => {
     wrapper.unmount()
   })
 
+  it('applies a late watched auto report of the previous episode after switching within the same anime', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const lateEnded = deferred<void>()
+    mocks.lastPlayer!.currentTime = 1400
+    mocks.reportProgress.mockImplementationOnce(() => lateEnded.promise)
+    mocks.lastPlayer!.emit('video:ended')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 1400, true))
+
+    // 新页面先读到旧进度（A 仍未看），随后 A 的保存才成功
+    mocks.getAnimeProgress.mockResolvedValue([progressRow(3, 900, false)])
+    await switchRoute('7')
+    expect(episodeRowState(wrapper, 0)).toBe('进行中')
+    lateEnded.resolve()
+    await flushPromises()
+    expect(episodeRowState(wrapper, 0)).toBe('已看')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ watched: true, position: 900 })
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 1/2')
+    // 当前集 B 不被写成已看，也不显示旧集的状态/错误
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    expect(episodeRowState(wrapper, 1)).toBe('未看')
+    expect(markButton(wrapper).text()).toBe('标为已看完')
+    expect(wrapper.find('.progress-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a watched auto report confirmed before the new page progress load resolves', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const lateEnded = deferred<void>()
+    mocks.lastPlayer!.currentTime = 1400
+    mocks.reportProgress.mockImplementationOnce(() => lateEnded.promise)
+    mocks.lastPlayer!.emit('video:ended')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 1400, true))
+
+    const staleProgress = deferred<ProgressRow[]>()
+    mocks.getAnimeProgress.mockImplementationOnce(() => staleProgress.promise)
+    mocks.route!.params.epId = '7'
+    await nextTick()
+    lateEnded.resolve()
+    await flushPromises()
+    // 新页的进度请求在保存之前读库，返回旧的未看结果，不得覆盖已确认的已看
+    staleProgress.resolve([progressRow(3, 900, false)])
+    await flushPromises()
+    expect(mocks.getAnimeProgress).toHaveBeenCalledTimes(2)
+    expect(progressMap(wrapper).get(3)).toMatchObject({ watched: true, position: 900 })
+    expect(episodeRowState(wrapper, 0)).toBe('已看')
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 1/2')
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    wrapper.unmount()
+  })
+
+  it('does not show a late auto report failure of the previous episode on the new page', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const lateEnded = deferred<void>()
+    mocks.lastPlayer!.currentTime = 1400
+    mocks.reportProgress.mockImplementationOnce(() => lateEnded.promise)
+    mocks.lastPlayer!.emit('video:ended')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 1400, true))
+
+    await switchRoute('7')
+    lateEnded.reject(new ApiError(5000, 'save failed'))
+    await flushPromises()
+    expect(wrapper.find('.progress-error').exists()).toBe(false)
+    expect(episodeRowState(wrapper, 0)).toBe('未看')
+    expect(progressMap(wrapper).has(3)).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('discards a late watched auto report of anime A on another anime page', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const lateEnded = deferred<void>()
+    mocks.lastPlayer!.currentTime = 1400
+    mocks.reportProgress.mockImplementationOnce(() => lateEnded.promise)
+    mocks.lastPlayer!.emit('video:ended')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 1400, true))
+
+    await switchRoute('9', '2')
+    lateEnded.resolve()
+    await flushPromises()
+    expect(progressMap(wrapper).has(3)).toBe(false)
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 0/2')
+    wrapper.unmount()
+  })
+
   it('stops UI writes after unmount and swallows late results', async () => {
     const ack = deferred<void>()
     mocks.reportProgress.mockImplementationOnce(() => ack.promise)

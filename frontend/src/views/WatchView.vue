@@ -160,7 +160,18 @@ function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched
     .then(async () => {
       try {
         await reportProgress(episode.id, position, watched)
-        if (serial !== loadSerial) return
+        if (unmounted) return
+        // 服务端 watched 只会 0→1：已看上报成功即记为已确认，供之后（可能读到旧库的）加载结果取并集。
+        if (watched) confirmedWatchedIds.add(episode.id)
+        if (serial !== loadSerial) {
+          // 切集后到达的旧集成功响应：仍是同一番剧且该集在当前列表中时，按集 ID 并入 watched=true；
+          // 不写 position（可能旧于新页加载的进度）、不动 progressError，异番响应丢弃。
+          if (watched && episode.anime_id === animeId.value && episodes.value.some((item) => item.id === episode.id)) {
+            const existing = progressByEpisode.value.get(episode.id)
+            if (!existing?.watched) updateProgressState(episode.id, existing?.position ?? 0, true)
+          }
+          return
+        }
         // 服务端 UpsertProgress 的 watched 只会 0→1 不回退；本地覆写时也要取并集，
         // 否则回看（拖回 90% 之前）会错误地把已看状态覆写为未看。
         // 本组件已确认的手动标记同样并入，避免迟到的自动上报把已看降回未看。
