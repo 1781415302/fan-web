@@ -32,6 +32,10 @@ const loading = ref(true)
 const error = ref('')
 const playerError = ref('')
 const progressError = ref('')
+// 手动「标为已看完」：在途 episode ID 需要驱动按钮文案，故用整体替换的响应式 Set；
+// 已确认 ID 仅用于与加载结果、自动上报响应取 watched 并集，随组件卸载清空。
+const markingEpisodeIds = ref(new Set<number>())
+const manualWatchedError = ref('')
 const downloadError = ref('')
 const { downloadingId, downloadEpisode } = useDownload()
 const statusMessage = ref('')
@@ -57,6 +61,8 @@ let player: Artplayer | null = null
 let activeEpisode: Episode | null = null
 let progressTimer: ReturnType<typeof setInterval> | undefined
 let loadSerial = 0
+let unmounted = false
+const confirmedWatchedIds = new Set<number>()
 let reportChain: Promise<void> = Promise.resolve()
 
 // 媒体票据有效期 12h（backend mediaTokenTTL），过期后 stream/subtitle 会返回
@@ -88,6 +94,12 @@ const currentStatus = computed(() => {
   if (currentProgress.value?.watched) return '已看'
   if ((currentProgress.value?.position || 0) > 0) return '进行中'
   return '未看'
+})
+const isCurrentMarking = computed(() => markingEpisodeIds.value.has(episodeId.value))
+const markWatchedLabel = computed(() => {
+  if (currentProgress.value?.watched) return '已看完'
+  if (isCurrentMarking.value) return '标记中…'
+  return '标为已看完'
 })
 
 function formatTime(value: number) {
@@ -137,6 +149,8 @@ function updateProgressState(id: number, position: number, watched: boolean) {
 }
 
 function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched = false) {
+  // 调用时捕获加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
+  const serial = loadSerial
   const position = Math.max(0, Math.floor(Number.isFinite(instance.currentTime) ? instance.currentTime : 0))
   const duration = Number.isFinite(instance.duration) ? instance.duration : 0
   const watched = forceWatched || (duration > 0 && position / duration >= 0.9)
@@ -146,12 +160,19 @@ function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched
     .then(async () => {
       try {
         await reportProgress(episode.id, position, watched)
+        if (serial !== loadSerial) return
         // 服务端 UpsertProgress 的 watched 只会 0→1 不回退；本地覆写时也要取并集，
         // 否则回看（拖回 90% 之前）会错误地把已看状态覆写为未看。
+        // 本组件已确认的手动标记同样并入，避免迟到的自动上报把已看降回未看。
         const existing = progressByEpisode.value.get(episode.id)
-        updateProgressState(episode.id, position, existing?.watched || watched)
+        updateProgressState(
+          episode.id,
+          position,
+          existing?.watched || watched || confirmedWatchedIds.has(episode.id),
+        )
         progressError.value = ''
       } catch (e: unknown) {
+        if (serial !== loadSerial) return
         progressError.value = e instanceof ApiError ? e.message : '播放进度保存失败'
       }
     })
@@ -463,12 +484,30 @@ function escapeTrackLabel(label: string) {
     .replace(/'/g, '&#39;')
 }
 
+// 本组件已确认的手动标记与加载响应取 watched 并集（迟到的 GET 可能早于 POST 确认）。
+// 仅合并响应所属番剧的集；position 仍以响应为准，缺席才用 0。
+function mergeConfirmedWatched(progressMap: Map<number, AnimeProgress>, loadedEpisodes: Episode[]) {
+  for (const episode of loadedEpisodes) {
+    if (!confirmedWatchedIds.has(episode.id)) continue
+    const existing = progressMap.get(episode.id)
+    if (existing?.watched) continue
+    progressMap.set(episode.id, {
+      episode_id: episode.id,
+      position: existing?.position ?? 0,
+      watched: true,
+      updated_at: existing?.updated_at ?? new Date().toISOString(),
+    })
+  }
+  return progressMap
+}
+
 async function load() {
   const serial = ++loadSerial
   destroyPlayer()
   loading.value = true
   error.value = ''
   playerError.value = ''
+  manualWatchedError.value = ''
 
   if (!Number.isInteger(animeId.value) || animeId.value <= 0 || !Number.isInteger(episodeId.value) || episodeId.value <= 0) {
     error.value = '无效的观看地址'
@@ -492,7 +531,10 @@ async function load() {
     mediaToken.value = media.token
     mediaTokenExpiresAt = new Date(media.expires_at).getTime()
     scheduleMediaTokenRefresh(mediaTokenExpiresAt)
-    progressByEpisode.value = new Map(progressList.map((progress) => [progress.episode_id, progress]))
+    progressByEpisode.value = mergeConfirmedWatched(
+      new Map(progressList.map((progress) => [progress.episode_id, progress])),
+      currentEpisodes,
+    )
     const selectedEpisode = currentEpisodes.find((episode) => episode.id === episodeId.value)
     if (!selectedEpisode) {
       error.value = currentEpisodes.length ? '集数不存在' : '暂无可播放集数，请先扫描视频文件'
@@ -542,6 +584,50 @@ async function handleDownload() {
   }
 }
 
+function manualWatchedErrorMessage(e: unknown) {
+  if (e instanceof ApiError) {
+    if (e.code === 1002) return '标记失败：该集已不存在，请刷新页面后重试'
+    return `标记失败：${e.message}`
+  }
+  return '标记失败：网络异常或请求超时，请稍后重试'
+}
+
+// 手动将当前集标为已看完：固定提交 position=0（服务端保留既有正断点，watched 取最大值），
+// 不改变播放器位置/播放状态，不依赖自动上报链；请求错误在此消费，不抛给 UI。
+async function markCurrentEpisodeWatched(): Promise<void> {
+  const episode = currentEpisode.value
+  if (unmounted || loading.value || !anime.value || !episode) return
+  if (episode.anime_id !== animeId.value || !Number.isInteger(episode.id) || episode.id <= 0) return
+  const id = episode.id
+  if (confirmedWatchedIds.has(id) || progressByEpisode.value.get(id)?.watched) return
+  if (markingEpisodeIds.value.has(id)) return
+
+  const serial = loadSerial
+  manualWatchedError.value = ''
+  markingEpisodeIds.value = new Set(markingEpisodeIds.value).add(id)
+  try {
+    await reportProgress(id, 0, true)
+  } catch (e: unknown) {
+    if (unmounted) return
+    const next = new Set(markingEpisodeIds.value)
+    next.delete(id)
+    markingEpisodeIds.value = next
+    // 错误文案按加载序号隔离：切集后旧请求的失败不提示到新集。
+    if (serial === loadSerial) manualWatchedError.value = manualWatchedErrorMessage(e)
+    return
+  }
+  if (unmounted) return
+  confirmedWatchedIds.add(id)
+  const next = new Set(markingEpisodeIds.value)
+  next.delete(id)
+  markingEpisodeIds.value = next
+  // 集 ID 全局唯一：仅当该集仍在当前已加载列表中才更新其行，切集/换番后不会写成别集状态。
+  if (episodes.value.some((item) => item.id === id)) {
+    const existing = progressByEpisode.value.get(id)
+    updateProgressState(id, existing?.position ?? 0, true)
+  }
+}
+
 function changeEpisode(offset: number) {
   const nextEpisode = episodes.value[currentIndex.value + offset]
   if (nextEpisode) navigateToEpisode(nextEpisode.id)
@@ -550,7 +636,10 @@ function changeEpisode(offset: number) {
 watch([animeId, episodeId], () => void load(), { immediate: true })
 
 onBeforeUnmount(() => {
+  unmounted = true
   ++loadSerial
+  markingEpisodeIds.value = new Set()
+  confirmedWatchedIds.clear()
   destroyPlayer()
 })
 </script>
@@ -593,6 +682,18 @@ onBeforeUnmount(() => {
             </select>
           </label>
           <label class="episode-select-label">
+            <span>观看状态</span>
+            <button
+              type="button"
+              class="action-btn"
+              data-testid="mark-episode-watched"
+              :disabled="loading || !currentEpisode || currentProgress?.watched === true || isCurrentMarking"
+              @click="markCurrentEpisodeWatched"
+            >
+              {{ markWatchedLabel }}
+            </button>
+          </label>
+          <label class="episode-select-label">
             <span>下载本集</span>
             <button type="button" class="action-btn" :disabled="loading || !currentEpisode || downloadingId === episodeId" @click="handleDownload">
               {{ downloadingId === episodeId ? '下载中...' : '下载' }}
@@ -614,6 +715,7 @@ onBeforeUnmount(() => {
           <p v-if="playerError" class="error-msg" role="alert">{{ playerError }}</p>
           <p v-if="downloadError" class="error-msg" role="alert">{{ downloadError }}</p>
           <p v-if="progressError" class="progress-error" role="alert">{{ progressError }}</p>
+          <p v-if="manualWatchedError" class="progress-error" role="alert" data-testid="mark-episode-watched-error">{{ manualWatchedError }}</p>
         </section>
 
         <aside class="episode-panel" aria-label="集数列表">

@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
+import { ApiError } from '../api'
 import WatchView from './WatchView.vue'
 
 const mocks = vi.hoisted(() => ({
@@ -299,6 +300,332 @@ describe('WatchView media token flow', () => {
     expect(mocks.artOptions).toHaveLength(1)
     expect('subtitle' in (mocks.artOptions[0] ?? {})).toBe(false)
     expect(mocks.artOptions[0]?.controls).toEqual([])
+    wrapper.unmount()
+  })
+})
+
+describe('WatchView manual watched', () => {
+  type ProgressRow = { episode_id: number; position: number; watched: boolean; updated_at: string }
+
+  function progressRow(episodeId: number, position: number, watched: boolean): ProgressRow {
+    return { episode_id: episodeId, position, watched, updated_at: '2026-01-01T00:00:00Z' }
+  }
+
+  function markButton(wrapper: ReturnType<typeof mountWatch>) {
+    return wrapper.get('[data-testid="mark-episode-watched"]')
+  }
+
+  function episodeRowState(wrapper: ReturnType<typeof mountWatch>, index: number) {
+    return wrapper.findAll('.episode-item')[index]?.find('.episode-state').text()
+  }
+
+  function progressMap(wrapper: ReturnType<typeof mountWatch>) {
+    return (wrapper.vm as unknown as { progressByEpisode: Map<number, ProgressRow> }).progressByEpisode
+  }
+
+  async function switchRoute(epId: string, id = '1') {
+    mocks.route!.params.id = id
+    mocks.route!.params.epId = epId
+    await nextTick()
+    await flushPromises()
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.artOptions.length = 0
+    mocks.artOn.length = 0
+    mocks.lastPlayer = null
+    mocks.route!.params.id = '1'
+    mocks.route!.params.epId = '3'
+    mocks.getAnime.mockImplementation(async (id: number) => ({
+      id,
+      title: `Test Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 1,
+      cover: '',
+      summary: '',
+      ep_count: 2,
+      file_path: '.',
+      created_at: '',
+    }))
+    mocks.listEpisodes.mockImplementation(async (id: number) =>
+      id === 2
+        ? [{ id: 9, anime_id: 2, ep_number: 1, title: '', file_path: 'b1.mp4', duration: 0 }]
+        : [
+            { id: 3, anime_id: 1, ep_number: 1, title: '', file_path: 'ep1.mp4', duration: 0 },
+            { id: 7, anime_id: 1, ep_number: 2, title: '', file_path: 'ep2.mp4', duration: 0 },
+          ],
+    )
+    mocks.getAnimeProgress.mockResolvedValue([])
+    mocks.reportProgress.mockResolvedValue(undefined)
+    mocks.getSubtitleTracks.mockResolvedValue([])
+    mocks.requestMediaToken.mockImplementation(async (episodeId: number) => ({
+      token: `media-${episodeId}`,
+      expires_at: new Date(Date.now() + 12 * 3600_000).toISOString(),
+    }))
+  })
+
+  it('sends one position=0 request, ignores repeat clicks and updates badge, list and count after ACK', async () => {
+    mocks.getAnimeProgress.mockResolvedValue([progressRow(3, 73, false)])
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    const wrapper = mountWatch()
+    await flushPromises()
+    mocks.lastPlayer!.currentTime = 40
+
+    const button = markButton(wrapper)
+    expect(button.text()).toBe('标为已看完')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.watch-controls [data-testid="mark-episode-watched"]').exists()).toBe(true)
+    expect(wrapper.find('.watch-state').text()).toBe('进行中')
+
+    await button.trigger('click')
+    await button.trigger('click')
+    await nextTick()
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+    expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
+    expect(button.text()).toBe('标记中…')
+    expect(button.attributes('disabled')).toBeDefined()
+
+    ack.resolve()
+    await flushPromises()
+    expect(button.text()).toBe('已看完')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+    expect(episodeRowState(wrapper, 0)).toBe('已看')
+    expect(episodeRowState(wrapper, 1)).toBe('未看')
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 1/2')
+    expect(wrapper.find('.episode-panel-heading > span').text()).toBe('1/2 已看')
+    expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+    // 保留既有进度图中的 position；播放器未重建、未销毁、位置不变
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 73, watched: true })
+    expect(mocks.artOptions).toHaveLength(1)
+    expect(mocks.destroy).not.toHaveBeenCalled()
+    expect(mocks.requestMediaToken).toHaveBeenCalledTimes(1)
+    expect(mocks.lastPlayer!.currentTime).toBe(40)
+
+    await button.trigger('click')
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('uses position 0 for an episode without a progress row', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    await markButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 0, watched: true })
+    wrapper.unmount()
+  })
+
+  it('does not send a request when the episode is already watched on the server', async () => {
+    mocks.getAnimeProgress.mockResolvedValue([progressRow(3, 120, true)])
+    const wrapper = mountWatch()
+    await flushPromises()
+    const button = markButton(wrapper)
+    expect(button.text()).toBe('已看完')
+    expect(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    expect(mocks.reportProgress).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows a readable error on failure and allows retry', async () => {
+    mocks.reportProgress
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockRejectedValueOnce(new ApiError(1002, '剧集不存在'))
+      .mockResolvedValueOnce(undefined)
+    const wrapper = mountWatch()
+    await flushPromises()
+    const button = markButton(wrapper)
+
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mark-episode-watched-error"]').text()).toContain('标记失败')
+    expect(button.text()).toBe('标为已看完')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mark-episode-watched-error"]').text()).toContain('已不存在')
+    expect(button.attributes('disabled')).toBeUndefined()
+    // 业务码 1002 不切到别集
+    expect(mocks.push).not.toHaveBeenCalled()
+
+    await button.trigger('click')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+    expect(button.text()).toBe('已看完')
+    wrapper.unmount()
+  })
+
+  it('late success for episode A updates only A row and never marks B watched', async () => {
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    const wrapper = mountWatch()
+    await flushPromises()
+    await markButton(wrapper).trigger('click')
+
+    await switchRoute('7')
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    expect(markButton(wrapper).text()).toBe('标为已看完')
+    expect(markButton(wrapper).attributes('disabled')).toBeUndefined()
+
+    ack.resolve()
+    await flushPromises()
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    expect(markButton(wrapper).text()).toBe('标为已看完')
+    expect(episodeRowState(wrapper, 0)).toBe('已看')
+    expect(episodeRowState(wrapper, 1)).toBe('未看')
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 1/2')
+
+    // 回到 A：即使 GET 仍返回未看，也取已确认的并集
+    mocks.getAnimeProgress.mockResolvedValue([progressRow(3, 0, false)])
+    await switchRoute('3')
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+    expect(markButton(wrapper).text()).toBe('已看完')
+    wrapper.unmount()
+  })
+
+  it('late failure for episode A is not shown on B nor after returning to A', async () => {
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    const wrapper = mountWatch()
+    await flushPromises()
+    await markButton(wrapper).trigger('click')
+
+    await switchRoute('7')
+    ack.reject(new Error('timeout'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+    expect(markButton(wrapper).text()).toBe('标为已看完')
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+
+    await switchRoute('3')
+    expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+    expect(markButton(wrapper).text()).toBe('标为已看完')
+    expect(markButton(wrapper).attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps A in flight when returning to A before the response arrives', async () => {
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    const wrapper = mountWatch()
+    await flushPromises()
+    await markButton(wrapper).trigger('click')
+    await switchRoute('7')
+    await switchRoute('3')
+    expect(markButton(wrapper).text()).toBe('标记中…')
+    await markButton(wrapper).trigger('click')
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+    ack.resolve()
+    await flushPromises()
+    expect(markButton(wrapper).text()).toBe('已看完')
+    wrapper.unmount()
+  })
+
+  it('does not write a late response of anime A into another anime page', async () => {
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    const wrapper = mountWatch()
+    await flushPromises()
+    await markButton(wrapper).trigger('click')
+
+    await switchRoute('9', '2')
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    ack.resolve()
+    await flushPromises()
+    expect(wrapper.find('.watch-state').text()).toBe('未看')
+    expect(progressMap(wrapper).has(3)).toBe(false)
+    expect(wrapper.find('.watch-meta').text()).toContain('已观看 0/2')
+    expect(markButton(wrapper).text()).toBe('标为已看完')
+    wrapper.unmount()
+  })
+
+  it('a late auto report with watched=false does not downgrade a manually confirmed episode', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const lateAuto = deferred<void>()
+    mocks.lastPlayer!.currentTime = 30
+    mocks.reportProgress.mockImplementationOnce(() => lateAuto.promise)
+    mocks.lastPlayer!.emit('video:pause')
+    // 自动上报链先发出（占用 lateAuto），之后再点手动标记
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+    await markButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+
+    lateAuto.resolve()
+    await flushPromises()
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ watched: true })
+
+    // 手动确认后，之后到达的自动上报同样不降级
+    mocks.lastPlayer!.currentTime = 12
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 12, watched: true })
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+    wrapper.unmount()
+  })
+
+  it('discards an auto report response that arrives after switching episodes', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    const lateAuto = deferred<void>()
+    mocks.lastPlayer!.currentTime = 30
+    mocks.reportProgress.mockImplementationOnce(() => lateAuto.promise)
+    mocks.lastPlayer!.emit('video:pause')
+    await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+
+    await switchRoute('7')
+    expect(episodeRowState(wrapper, 0)).toBe('未看')
+    lateAuto.resolve()
+    await flushPromises()
+    // 旧 loadSerial 的响应不得写入当前页面状态（否则 A 行会变成「进行中」）
+    expect(episodeRowState(wrapper, 0)).toBe('未看')
+    expect(progressMap(wrapper).has(3)).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('stops UI writes after unmount and swallows late results', async () => {
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    const wrapper = mountWatch()
+    await flushPromises()
+    await markButton(wrapper).trigger('click')
+    const map = progressMap(wrapper)
+    wrapper.unmount()
+    ack.resolve()
+    await flushPromises()
+    expect(map.size).toBe(0)
+
+    const failing = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => failing.promise)
+    const second = mountWatch()
+    await flushPromises()
+    await markButton(second).trigger('click')
+    second.unmount()
+    failing.reject(new Error('late'))
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows manual marking while paused with no playback progress', async () => {
+    const wrapper = mountWatch()
+    await flushPromises()
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    mocks.reportProgress.mockClear()
+    await markButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+    expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
     wrapper.unmount()
   })
 })
