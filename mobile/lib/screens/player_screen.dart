@@ -156,6 +156,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _listIdentity = identity;
       _listGeneration++;
       _listLoading = false;
+      if (identity == null) {
+        // 身份失效：一并作废「已请求」记录，恢复为同一身份时才会重新加载列表。
+        _requestedListIdentity = null;
+      }
       _selectedEpisode = null;
       _scheduleEpisodeListSync();
     }

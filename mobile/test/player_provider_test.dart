@@ -2113,6 +2113,37 @@ void _episodePickerTests() {
       expect(harness.natives.players.every((p) => p.disposeCount == 1), isTrue);
     });
 
+    testWidgets('身份暂时失效后恢复为同一账号：作废已请求记录并重新加载列表', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final animeApi = harness.natives.animeApi as _ScriptedAnimeApi;
+      expect(animeApi.listEpisodesCount, 1);
+
+      // 身份暂时不可用（登录失效）：列表被清空。
+      harness.natives.authNotifier.setAuth(
+        const AuthState.unauthenticated(serverUrl: _serverUrl),
+      );
+      await _settleIo(tester, 20);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(PlayerScreen), findsOneWidget);
+
+      // 恢复为同一账号、同一服务器：必须重新请求，面板不得停在加载中。
+      harness.natives.authNotifier.setAuth(userAuthState());
+      await _settleIo(tester, 20);
+      expect(tester.takeException(), isNull);
+      expect(animeApi.listEpisodesCount, 2);
+      await _openPicker(tester);
+      expect(
+        find.byKey(const Key('player-episode-option-100')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('player-episode-option-122')),
+        findsOneWidget,
+      );
+
+      await harness.unmount();
+    });
+
     testWidgets('取消（关闭/遮罩/返回键）：不换集、不离开播放器；面板打开时控制层不隐藏', (tester) async {
       final harness = await _mountWatchRoute(tester);
       final player = harness.natives.players.single;
