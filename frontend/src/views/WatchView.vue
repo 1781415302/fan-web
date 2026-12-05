@@ -142,6 +142,13 @@ function currentSessionToken() {
   return window.localStorage.getItem(TOKEN_STORAGE_KEY)
 }
 
+// 本页加载时（load()）的登录会话。所有进度写操作（自动保存、退出最终保存、手动标记）都绑定它：
+// 另一标签页换了账号后，旧页不得再用新账号的凭据发请求，响应也不得再写 UI。
+let loadedSessionToken: string | null = currentSessionToken()
+function isLoadedSessionCurrent(token: string | null) {
+  return currentSessionToken() === token
+}
+
 function updateProgressState(id: number, position: number, watched: boolean) {
   const next = new Map(progressByEpisode.value)
   next.set(id, {
@@ -163,16 +170,17 @@ function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched
 // 所有进度保存（含销毁时的最终保存）都经同一串行队列，保证同一集不会乱序覆盖。
 // serial 为发起保存时所属的加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
 function enqueueProgressReport(episode: Episode, position: number, watched: boolean, serial: number) {
-  // 入队时记录登录凭据（与 api 请求拦截器同源）：排队期间若账号已切换/登出，
-  // 丢弃这次保存，不发请求也不写 UI，避免把旧账号的断点或已看写到新账号。
-  const sessionToken = currentSessionToken()
+  // 绑定本页加载时的登录会话（与 api 请求拦截器同源）：入队时、发送前都要求当前会话仍是它，
+  // 否则丢弃这次保存，不发请求也不写 UI；响应返回后会话已变同样不写 UI（成功/失败一样）。
+  const sessionToken = loadedSessionToken
+  if (!isLoadedSessionCurrent(sessionToken)) return reportChain
   reportChain = reportChain
     .catch(() => undefined)
     .then(async () => {
-      if (currentSessionToken() !== sessionToken) return
+      if (!isLoadedSessionCurrent(sessionToken)) return
       try {
         await reportProgress(episode.id, position, watched)
-        if (unmounted) return
+        if (unmounted || !isLoadedSessionCurrent(sessionToken)) return
         // 服务端 watched 只会 0→1：已看上报成功即记为已确认，供之后（可能读到旧库的）加载结果取并集。
         if (watched) confirmedWatchedIds.add(episode.id)
         if (serial !== loadSerial) {
@@ -195,7 +203,7 @@ function enqueueProgressReport(episode: Episode, position: number, watched: bool
         )
         progressError.value = ''
       } catch (e: unknown) {
-        if (serial !== loadSerial) return
+        if (serial !== loadSerial || !isLoadedSessionCurrent(sessionToken)) return
         progressError.value = e instanceof ApiError ? e.message : '播放进度保存失败'
       }
     })
@@ -528,7 +536,15 @@ function mergeConfirmedWatched(progressMap: Map<number, AnimeProgress>, loadedEp
 
 async function load() {
   const serial = ++loadSerial
+  // 先销毁旧播放器（其最终保存仍绑定旧会话），再把本页会话更新为当前登录会话。
   destroyPlayer()
+  const sessionToken = currentSessionToken()
+  if (sessionToken !== loadedSessionToken) {
+    // 会话变了：旧会话的已确认/在途标记不得带入新账号的页面。
+    loadedSessionToken = sessionToken
+    confirmedWatchedIds.clear()
+    markingEpisodeIds.value = new Set()
+  }
   loading.value = true
   error.value = ''
   playerError.value = ''
@@ -627,6 +643,10 @@ async function markCurrentEpisodeWatched(): Promise<void> {
   if (confirmedWatchedIds.has(id) || progressByEpisode.value.get(id)?.watched) return
   if (markingEpisodeIds.value.has(id)) return
 
+  // 绑定本页加载时的登录会话：发送前会话已变（如另一标签页换了账号）则不发请求、不写 UI。
+  const sessionToken = loadedSessionToken
+  if (!isLoadedSessionCurrent(sessionToken)) return
+
   const serial = loadSerial
   manualWatchedError.value = ''
   markingEpisodeIds.value = new Set(markingEpisodeIds.value).add(id)
@@ -637,15 +657,20 @@ async function markCurrentEpisodeWatched(): Promise<void> {
     const next = new Set(markingEpisodeIds.value)
     next.delete(id)
     markingEpisodeIds.value = next
-    // 错误文案按加载序号隔离：切集后旧请求的失败不提示到新集。
-    if (serial === loadSerial) manualWatchedError.value = manualWatchedErrorMessage(e)
+    // 错误文案按加载序号隔离：切集后旧请求的失败不提示到新集；会话已变也不提示。
+    if (serial === loadSerial && isLoadedSessionCurrent(sessionToken)) {
+      manualWatchedError.value = manualWatchedErrorMessage(e)
+    }
     return
   }
   if (unmounted) return
-  confirmedWatchedIds.add(id)
+  const sessionChanged = !isLoadedSessionCurrent(sessionToken)
   const next = new Set(markingEpisodeIds.value)
   next.delete(id)
   markingEpisodeIds.value = next
+  // 会话已变：只释放在途标记，不确认已看、不写列表。
+  if (sessionChanged) return
+  confirmedWatchedIds.add(id)
   // 集 ID 全局唯一：仅当该集仍在当前已加载列表中才更新其行，切集/换番后不会写成别集状态。
   if (episodes.value.some((item) => item.id === id)) {
     const existing = progressByEpisode.value.get(id)

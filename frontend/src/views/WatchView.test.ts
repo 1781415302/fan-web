@@ -828,8 +828,8 @@ describe('WatchView manual watched', () => {
       first.resolve()
       await flushPromises()
       expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
-      // 已发出的 30 秒保存按其自身结果落地，排队的 50 秒被丢弃
-      expect(progressMap(wrapper).get(3)?.position).toBe(30)
+      // 排队的 50 秒被丢弃；已发出的 30 秒其响应返回时会话已变，同样不写 UI
+      expect(progressMap(wrapper).get(3)).toBeUndefined()
       wrapper.unmount()
     })
 
@@ -869,6 +869,141 @@ describe('WatchView manual watched', () => {
         [3, 950, true],
       ])
       expect(episodeRowState(wrapper, 0)).toBe('已看')
+      wrapper.unmount()
+    })
+  })
+
+  describe('progress writes bound to the session of the page load', () => {
+    function loginAs(token: string) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token)
+    }
+
+    async function mountAs(token: string) {
+      loginAs(token)
+      const wrapper = mountWatch()
+      await flushPromises()
+      return wrapper
+    }
+
+    it('manual mark after another tab logged in as B sends nothing and shows nothing', async () => {
+      const wrapper = await mountAs('token-A')
+      loginAs('token-B')
+      await markButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(mocks.reportProgress).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+      expect(markButton(wrapper).text()).toBe('标为已看完')
+      expect(progressMap(wrapper).has(3)).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('manual mark success arriving after the session changed does not write UI', async () => {
+      const wrapper = await mountAs('token-A')
+      const ack = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+      await markButton(wrapper).trigger('click')
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+      loginAs('token-B')
+      ack.resolve()
+      await flushPromises()
+      expect(progressMap(wrapper).has(3)).toBe(false)
+      expect(wrapper.find('.watch-state').text()).toBe('未看')
+      expect(wrapper.find('.watch-meta').text()).toContain('已观看 0/2')
+      expect(markButton(wrapper).text()).toBe('标为已看完')
+      wrapper.unmount()
+    })
+
+    it('manual mark failure arriving after the session changed shows no error', async () => {
+      const wrapper = await mountAs('token-A')
+      const ack = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+      await markButton(wrapper).trigger('click')
+      loginAs('token-B')
+      ack.reject(new ApiError(5000, 'boom'))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+      expect(markButton(wrapper).text()).toBe('标为已看完')
+      wrapper.unmount()
+    })
+
+    it('the final save on episode switch is not sent with B credentials', async () => {
+      const wrapper = await mountAs('token-A')
+      setPlayback(75, 1000)
+      loginAs('token-B')
+      await switchRoute('7')
+      expect(mocks.reportProgress).not.toHaveBeenCalled()
+      expect(progressMap(wrapper).has(3)).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('the final save on unmount is not sent with B credentials', async () => {
+      const wrapper = await mountAs('token-A')
+      setPlayback(75, 1000)
+      loginAs('token-B')
+      wrapper.unmount()
+      await flushPromises()
+      expect(mocks.reportProgress).not.toHaveBeenCalled()
+    })
+
+    it('periodic/pause and ended reports are not sent after the session changed', async () => {
+      const wrapper = await mountAs('token-A')
+      loginAs('token-B')
+      setPlayback(30, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      mocks.lastPlayer!.emit('video:ended')
+      await flushPromises()
+      expect(mocks.reportProgress).not.toHaveBeenCalled()
+      expect(progressMap(wrapper).has(3)).toBe(false)
+      expect(wrapper.find('.progress-error').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('auto save responses arriving after the session changed write no UI (success and failure)', async () => {
+      const wrapper = await mountAs('token-A')
+      const ok = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => ok.promise)
+      setPlayback(950, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 950, true))
+      loginAs('token-B')
+      ok.resolve()
+      await flushPromises()
+      expect(progressMap(wrapper).has(3)).toBe(false)
+      expect(episodeRowState(wrapper, 0)).toBe('未看')
+      wrapper.unmount()
+
+      loginAs('token-A')
+      const second = mountWatch()
+      await flushPromises()
+      const bad = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => bad.promise)
+      setPlayback(30, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledTimes(2))
+      loginAs('token-B')
+      bad.reject(new ApiError(5000, 'save failed'))
+      await flushPromises()
+      expect(second.find('.progress-error').exists()).toBe(false)
+      second.unmount()
+    })
+
+    it('reloading after the session changed rebinds to B and drops A confirmations', async () => {
+      const wrapper = await mountAs('token-A')
+      await markButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.watch-state').text()).toBe('已看')
+
+      loginAs('token-B')
+      mocks.getAnimeProgress.mockResolvedValue([])
+      await switchRoute('7')
+      await switchRoute('3')
+      // A 的已确认不带入 B 的页面
+      expect(wrapper.find('.watch-state').text()).toBe('未看')
+      mocks.reportProgress.mockClear()
+      await markButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
+      expect(wrapper.find('.watch-state').text()).toBe('已看')
       wrapper.unmount()
     })
   })
