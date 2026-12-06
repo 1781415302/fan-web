@@ -3,6 +3,7 @@ import { AxiosError } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import api, { TOKEN_STORAGE_KEY } from './index'
+import { reportProgress } from './progress'
 
 // 用请求替身驱动真实的 axios 请求/响应拦截器：每个请求挂起到测试放行。
 type Gate = {
@@ -103,5 +104,71 @@ describe('api 401/2001 ownership', () => {
     await request
     expect(assign).toHaveBeenCalledTimes(1)
     vi.unstubAllGlobals()
+  })
+  describe('explicit session token on progress reports', () => {
+    it('sends the explicit token even though another account is stored', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      const request = reportProgress(3, 0, true, 'token-A').catch(() => undefined)
+      await flush()
+      expect(gates[0].config.headers.Authorization).toBe('Bearer token-A')
+      gates[0].respond(200, { code: 0, message: 'ok', data: null })
+      await request
+    })
+
+    it('keeps the explicit token when the stored credential changes right after the call', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+      const request = reportProgress(3, 0, true, 'token-A').catch(() => undefined)
+      // 调用返回后、请求拦截器真正读取凭据之前，另一标签页换成了账号 B
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      await flush()
+      expect(gates[0].config.headers.Authorization).toBe('Bearer token-A')
+      gates[0].respond(200, { code: 0, message: 'ok', data: null })
+      await request
+    })
+
+    it('still fills Authorization from the stored token when none is given', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      const request = reportProgress(3, 0, true).catch(() => undefined)
+      await flush()
+      expect(gates[0].config.headers.Authorization).toBe('Bearer token-B')
+      gates[0].respond(200, { code: 0, message: 'ok', data: null })
+      await request
+    })
+
+    it('does not overwrite an Authorization header provided by the caller', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      const request = api.get('/x', { headers: { Authorization: 'Bearer explicit' } }).catch(() => undefined)
+      await flush()
+      expect(gates[0].config.headers.Authorization).toBe('Bearer explicit')
+      gates[0].respond(200, { code: 0, message: 'ok', data: null })
+      await request
+    })
+
+    it('late 2001 of a request carrying an explicit old token does not clear the new account', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      const request = reportProgress(3, 0, true, 'token-A').catch(() => undefined)
+      await flush()
+      gates[0].respond(200, unauthenticated)
+      await request
+      expect(window.localStorage.getItem(TOKEN_STORAGE_KEY)).toBe('token-B')
+    })
+
+    it('late 401 of a request carrying an explicit old token does not clear the new account', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+      const request = reportProgress(3, 0, true, 'token-A').catch(() => undefined)
+      await flush()
+      gates[0].respond(401, {})
+      await request
+      expect(window.localStorage.getItem(TOKEN_STORAGE_KEY)).toBe('token-B')
+    })
+
+    it('2001 of a request whose explicit token is still the current session clears it', async () => {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+      const request = reportProgress(3, 0, true, 'token-A').catch(() => undefined)
+      await flush()
+      gates[0].respond(200, unauthenticated)
+      await request
+      expect(window.localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull()
+    })
   })
 })

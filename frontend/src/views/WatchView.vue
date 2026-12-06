@@ -150,6 +150,13 @@ function isLoadedSessionCurrent(token: string | null) {
   return currentSessionToken() === token
 }
 
+// 显式携带绑定会话的 token 发送进度（无 token 的会话沿用默认行为），请求不会再被换成新账号的凭据。
+function sendProgress(episodeId: number, position: number, watched: boolean, sessionToken: string | null) {
+  return sessionToken
+    ? reportProgress(episodeId, position, watched, sessionToken)
+    : reportProgress(episodeId, position, watched)
+}
+
 function updateProgressState(id: number, position: number, watched: boolean) {
   const next = new Map(progressByEpisode.value)
   next.set(id, {
@@ -180,7 +187,7 @@ function enqueueProgressReport(episode: Episode, position: number, watched: bool
     .then(async () => {
       if (!isLoadedSessionCurrent(sessionToken)) return
       try {
-        await reportProgress(episode.id, position, watched)
+        await sendProgress(episode.id, position, watched, sessionToken)
         if (unmounted || !isLoadedSessionCurrent(sessionToken)) return
         // 服务端 watched 只会 0→1：已看上报成功即记为已确认，供之后（可能读到旧库的）加载结果取并集。
         if (watched) confirmedWatchedIds.add(episode.id)
@@ -661,7 +668,7 @@ async function markCurrentEpisodeWatched(): Promise<void> {
   const registration = Symbol('mark')
   markingEpisodeIds.value = new Map(markingEpisodeIds.value).set(id, registration)
   try {
-    await reportProgress(id, 0, true)
+    await sendProgress(id, 0, true, sessionToken)
   } catch (e: unknown) {
     if (unmounted) return
     releaseMarking(id, registration)

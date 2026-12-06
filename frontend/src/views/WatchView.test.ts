@@ -794,7 +794,7 @@ describe('WatchView manual watched', () => {
         return first.promise
       })
       mocks.lastPlayer!.emit('video:pause')
-      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false, 'token-A'))
 
       setPlayback(950, 1000)
       mocks.reportProgress.mockImplementation(recorder.impl)
@@ -820,7 +820,7 @@ describe('WatchView manual watched', () => {
       mocks.reportProgress.mockImplementationOnce(() => first.promise)
       setPlayback(30, 1000)
       mocks.lastPlayer!.emit('video:pause')
-      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false, 'token-A'))
 
       setPlayback(50, 1000)
       mocks.lastPlayer!.emit('video:pause') // 排在队列里，凭据 A
@@ -841,7 +841,7 @@ describe('WatchView manual watched', () => {
       mocks.reportProgress.mockImplementationOnce(() => first.promise)
       setPlayback(30, 1000)
       mocks.lastPlayer!.emit('video:pause')
-      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false, 'token-A'))
       setPlayback(50, 1000)
       mocks.lastPlayer!.emit('video:pause')
       localStorage.removeItem(TOKEN_STORAGE_KEY)
@@ -859,7 +859,7 @@ describe('WatchView manual watched', () => {
       mocks.reportProgress.mockImplementationOnce(() => first.promise)
       setPlayback(30, 1000)
       mocks.lastPlayer!.emit('video:pause')
-      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false))
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 30, false, 'token-A'))
       setPlayback(950, 1000)
       await switchRoute('7')
       first.resolve()
@@ -964,7 +964,7 @@ describe('WatchView manual watched', () => {
       mocks.reportProgress.mockImplementationOnce(() => ok.promise)
       setPlayback(950, 1000)
       mocks.lastPlayer!.emit('video:pause')
-      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 950, true))
+      await vi.waitFor(() => expect(mocks.reportProgress).toHaveBeenCalledWith(3, 950, true, 'token-A'))
       loginAs('token-B')
       ok.resolve()
       await flushPromises()
@@ -1036,6 +1036,36 @@ describe('WatchView manual watched', () => {
       wrapper.unmount()
     })
 
+    it('passes the bound session token explicitly for manual, periodic/ended and destroy saves', async () => {
+      const wrapper = await mountAs('token-A')
+      await markButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 0, true, 'token-A')
+
+      setPlayback(30, 1000)
+      mocks.lastPlayer!.emit('video:pause')
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 30, false, 'token-A')
+      mocks.lastPlayer!.emit('video:ended')
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 30, true, 'token-A')
+
+      setPlayback(75, 1000)
+      await switchRoute('7')
+      expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 75, false, 'token-A')
+      wrapper.unmount()
+    })
+
+    it('passes the token of the session of the latest load after a reload', async () => {
+      const wrapper = await mountAs('token-A')
+      loginAs('token-B')
+      await switchRoute('7')
+      await markButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(mocks.reportProgress).toHaveBeenLastCalledWith(7, 0, true, 'token-B')
+      wrapper.unmount()
+    })
+
     it('reloading after the session changed rebinds to B and drops A confirmations', async () => {
       const wrapper = await mountAs('token-A')
       await markButton(wrapper).trigger('click')
@@ -1051,7 +1081,7 @@ describe('WatchView manual watched', () => {
       mocks.reportProgress.mockClear()
       await markButton(wrapper).trigger('click')
       await flushPromises()
-      expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
+      expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true, 'token-B')
       expect(wrapper.find('.watch-state').text()).toBe('已看')
       wrapper.unmount()
     })

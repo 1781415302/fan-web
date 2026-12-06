@@ -24,8 +24,9 @@ const api = axios.create({
 })
 
 api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
+  // 调用方显式提供 Authorization（如进度上报绑定的会话 token）时不覆盖。
   const token = localStorage.getItem(TOKEN_STORAGE_KEY)
-  if (token) {
+  if (token && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${token}`
   }
   return config
