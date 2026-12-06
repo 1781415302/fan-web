@@ -883,3 +883,368 @@ func TestDownloadRouteRegistration(t *testing.T) {
 		t.Fatalf("download route must be outside the JWTAuth group (before middleware.JWTAuth)")
 	}
 }
+
+func TestManualWatchedProgressContract(t *testing.T) {
+	rootPath := t.TempDir()
+	databasePath := filepath.Join(t.TempDir(), "manual-watched-contract.db")
+	if err := database.Init(databasePath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if database.DB != nil {
+			_ = database.DB.Close()
+		}
+	})
+	// 基线 InitAdmin 只用于初始化库；被测 JWT 来自两个普通用户。
+	if err := database.InitAdmin("admin", "password"); err != nil {
+		t.Fatal(err)
+	}
+	userA, err := database.CreateUser("manual-alice", "password", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userB, err := database.CreateUser("manual-bob", "password", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if userA.IsAdmin || userB.IsAdmin {
+		t.Fatalf("test JWTs must belong to ordinary users, got is_admin A=%v B=%v", userA.IsAdmin, userB.IsAdmin)
+	}
+
+	mustAnime := func(title string, epCount int) (int64, []models.Episode) {
+		t.Helper()
+		anime, err := database.CreateAnime(&models.Anime{Title: title, EpCount: epCount})
+		if err != nil {
+			t.Fatal(err)
+		}
+		episodes := make([]models.Episode, epCount)
+		for i := 0; i < epCount; i++ {
+			episodes[i] = models.Episode{
+				EpNumber: i + 1,
+				FilePath: title + "/" + strconv.Itoa(i+1) + ".mp4",
+			}
+		}
+		if err := database.SyncEpisodes(anime.ID, episodes); err != nil {
+			t.Fatal(err)
+		}
+		listed, err := database.ListEpisodesByAnimeID(anime.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(listed) != epCount {
+			t.Fatalf("%s: expected %d episodes, got %d", title, epCount, len(listed))
+		}
+		return anime.ID, listed
+	}
+	contractAnimeID, contractEps := mustAnime("ManualContract", 3)
+	continueAnimeID, continueEps := mustAnime("ManualContinue", 3)
+
+	auth := services.NewAuthService("manual-watched-secret", 24*60*60*1e9)
+	tokenA, _, err := auth.IssueToken(*userA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenB, _, err := auth.IssueToken(*userB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewEpisodeHandler(auth, services.NewScannerService(rootPath))
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	// continue / anime 必须写在 /progress/:episode_id 之前，否则会被当成 episode_id。
+	router.GET("/api/progress/continue", middleware.JWTAuth(auth), handler.Continue)
+	router.GET("/api/progress/anime/:anime_id", middleware.JWTAuth(auth), handler.AnimeProgress)
+	router.GET("/api/progress/:episode_id", middleware.JWTAuth(auth), handler.GetProgress)
+	router.POST("/api/progress/:episode_id", middleware.JWTAuth(auth), handler.ReportProgress)
+
+	progressPath := func(episodeID int64) string {
+		return "/api/progress/" + strconv.FormatInt(episodeID, 10)
+	}
+	type apiResp struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	type progressView struct {
+		Position  int    `json:"position"`
+		Watched   bool   `json:"watched"`
+		UpdatedAt string `json:"updated_at"`
+		EpisodeID int64  `json:"episode_id"`
+	}
+
+	do := func(method, path, token string, body []byte) apiResp {
+		t.Helper()
+		var recorderBody *bytes.Reader
+		if body != nil {
+			recorderBody = bytes.NewReader(body)
+		}
+		recorder := httptest.NewRecorder()
+		var request *http.Request
+		if recorderBody != nil {
+			request = httptest.NewRequest(method, path, recorderBody)
+			request.Header.Set("Content-Type", "application/json")
+		} else {
+			request = httptest.NewRequest(method, path, nil)
+		}
+		if token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+		router.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s %s: expected HTTP 200, got %d body=%s", method, path, recorder.Code, recorder.Body.String())
+		}
+		var resp apiResp
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s %s: decode envelope: %v body=%s", method, path, err, recorder.Body.String())
+		}
+		return resp
+	}
+	postManual := func(episodeID int64, token string) apiResp {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"position": 0, "watched": true})
+		return do(http.MethodPost, progressPath(episodeID), token, body)
+	}
+	postReport := func(episodeID int64, token string, position int, watched bool) apiResp {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"position": position, "watched": watched})
+		return do(http.MethodPost, progressPath(episodeID), token, body)
+	}
+	getEpisode := func(episodeID int64, token string) (apiResp, progressView) {
+		t.Helper()
+		resp := do(http.MethodGet, progressPath(episodeID), token, nil)
+		var view progressView
+		if resp.Code == 0 {
+			if err := json.Unmarshal(resp.Data, &view); err != nil {
+				t.Fatalf("decode progress: %v data=%s", err, resp.Data)
+			}
+		}
+		return resp, view
+	}
+	assertOKNull := func(resp apiResp, context string) {
+		t.Helper()
+		if resp.Code != 0 || resp.Message != "ok" || string(resp.Data) != "null" {
+			t.Fatalf("%s: expected {code:0,message:ok,data:null}, got code=%d message=%q data=%s",
+				context, resp.Code, resp.Message, resp.Data)
+		}
+	}
+	assertProgress := func(view progressView, position int, watched bool, context string) {
+		t.Helper()
+		if view.Position != position || view.Watched != watched {
+			t.Fatalf("%s: expected position=%d watched=%v, got position=%d watched=%v updated_at=%q",
+				context, position, watched, view.Position, view.Watched, view.UpdatedAt)
+		}
+		if view.UpdatedAt == "" {
+			t.Fatalf("%s: updated_at must be a string, got empty", context)
+		}
+	}
+	getContinue := func(token string) []models.ContinueItem {
+		t.Helper()
+		resp := do(http.MethodGet, "/api/progress/continue", token, nil)
+		if resp.Code != 0 {
+			t.Fatalf("GET /api/progress/continue: expected code 0, got %d data=%s", resp.Code, resp.Data)
+		}
+		var payload struct {
+			Items []models.ContinueItem `json:"items"`
+		}
+		if err := json.Unmarshal(resp.Data, &payload); err != nil {
+			t.Fatalf("decode continue items: %v data=%s", err, resp.Data)
+		}
+		return payload.Items
+	}
+	findContinue := func(items []models.ContinueItem, animeID int64) *models.ContinueItem {
+		for i := range items {
+			if items[i].Anime.ID == animeID {
+				item := items[i]
+				return &item
+			}
+		}
+		return nil
+	}
+
+	// —— 无 JWT / 非法 ID / 不存在的 ID / 缺 position 保持既有业务错误 ——
+	if resp := do(http.MethodPost, progressPath(contractEps[0].ID), "", []byte(`{"position":0,"watched":true}`)); resp.Code != 2001 {
+		t.Fatalf("POST without JWT: expected 2001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodGet, progressPath(contractEps[0].ID), "", nil); resp.Code != 2001 {
+		t.Fatalf("GET without JWT: expected 2001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodGet, "/api/progress/continue", "", nil); resp.Code != 2001 {
+		t.Fatalf("GET continue without JWT: expected 2001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodPost, progressPath(contractEps[0].ID), "not-a-jwt", []byte(`{"position":0,"watched":true}`)); resp.Code != 2001 {
+		t.Fatalf("POST invalid JWT: expected 2001, got %d", resp.Code)
+	}
+	if resp := postManual(0, tokenA); resp.Code != 1001 {
+		t.Fatalf("POST episode_id=0: expected 1001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodPost, "/api/progress/-1", tokenA, []byte(`{"position":0,"watched":true}`)); resp.Code != 1001 {
+		t.Fatalf("POST episode_id=-1: expected 1001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodPost, "/api/progress/abc", tokenA, []byte(`{"position":0,"watched":true}`)); resp.Code != 1001 {
+		t.Fatalf("POST episode_id=abc: expected 1001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodPost, progressPath(contractEps[0].ID), tokenA, []byte(`{"watched":true}`)); resp.Code != 1001 {
+		t.Fatalf("POST missing position: expected 1001, got %d", resp.Code)
+	}
+	if resp := do(http.MethodPost, progressPath(contractEps[0].ID), tokenA, []byte(`{"position":-1,"watched":true}`)); resp.Code != 1001 {
+		t.Fatalf("POST negative position: expected 1001, got %d", resp.Code)
+	}
+	missingID := int64(999999)
+	if resp := postManual(missingID, tokenA); resp.Code != 1002 {
+		t.Fatalf("POST missing episode: expected 1002, got %d", resp.Code)
+	}
+	if resp, _ := getEpisode(missingID, tokenA); resp.Code != 1002 {
+		t.Fatalf("GET missing episode: expected 1002, got %d", resp.Code)
+	}
+
+	// —— 此前无行：手动哨兵生成 {position:0,watched:true} ——
+	if resp, view := getEpisode(contractEps[0].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET empty progress: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 0, false, "empty row before manual mark")
+	}
+	assertOKNull(postManual(contractEps[0].ID, tokenA), "manual mark with no prior row")
+	if resp, view := getEpisode(contractEps[0].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET after first manual mark: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 0, true, "no-breakpoint manual mark")
+	}
+
+	// —— 原状态 {position:73,watched:false} 手动后保留正断点 ——
+	assertOKNull(postReport(contractEps[2].ID, tokenA, 73, false), "seed breakpoint 73")
+	if resp, view := getEpisode(contractEps[2].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET seeded breakpoint: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 73, false, "seeded {73,false}")
+	}
+	assertOKNull(postManual(contractEps[2].ID, tokenA), "manual mark with breakpoint")
+	var firstUpdatedAt string
+	if resp, view := getEpisode(contractEps[2].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET after breakpoint manual mark: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 73, true, "breakpoint retained after manual mark")
+		firstUpdatedAt = view.UpdatedAt
+	}
+
+	// —— 重复提交保持已看与断点，updated_at 可以更新 ——
+	assertOKNull(postManual(contractEps[2].ID, tokenA), "repeat manual mark")
+	if resp, view := getEpisode(contractEps[2].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET after repeat manual mark: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 73, true, "repeat manual mark keeps breakpoint and watched")
+		if view.UpdatedAt < firstUpdatedAt {
+			t.Fatalf("repeat submit must not rewind updated_at: first=%q later=%q", firstUpdatedAt, view.UpdatedAt)
+		}
+	}
+
+	// —— 之后普通上报 {position:89,watched:false} 不得取消已看 ——
+	assertOKNull(postReport(contractEps[2].ID, tokenA, 89, false), "normal report after manual watched")
+	if resp, view := getEpisode(contractEps[2].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET after later normal report: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 89, true, "manual then normal report")
+	}
+
+	// —— 相反顺序：先普通上报再手动，结果同样是 {89,true} ——
+	assertOKNull(postReport(contractEps[1].ID, tokenA, 89, false), "normal report before manual")
+	if resp, view := getEpisode(contractEps[1].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET after pre-manual normal report: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 89, false, "normal report before manual")
+	}
+	assertOKNull(postManual(contractEps[1].ID, tokenA), "manual mark after normal report")
+	if resp, view := getEpisode(contractEps[1].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET after normal then manual: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 89, true, "normal then manual report")
+	}
+
+	// 番剧进度列表应带 episode_id，且仅反映当前用户。
+	animeResp := do(http.MethodGet, "/api/progress/anime/"+strconv.FormatInt(contractAnimeID, 10), tokenA, nil)
+	if animeResp.Code != 0 {
+		t.Fatalf("GET anime progress A: expected code 0, got %d data=%s", animeResp.Code, animeResp.Data)
+	}
+	var animeItems []progressView
+	if err := json.Unmarshal(animeResp.Data, &animeItems); err != nil {
+		t.Fatalf("decode anime progress: %v data=%s", err, animeResp.Data)
+	}
+	byEpisode := map[int64]progressView{}
+	for _, item := range animeItems {
+		if item.EpisodeID == 0 {
+			t.Fatalf("anime progress item missing episode_id: %#v", item)
+		}
+		byEpisode[item.EpisodeID] = item
+	}
+	if item, ok := byEpisode[contractEps[0].ID]; !ok {
+		t.Fatalf("anime progress missing ep1")
+	} else {
+		assertProgress(item, 0, true, "anime progress ep1")
+	}
+	if item, ok := byEpisode[contractEps[1].ID]; !ok {
+		t.Fatalf("anime progress missing ep2")
+	} else {
+		assertProgress(item, 89, true, "anime progress ep2")
+	}
+	if item, ok := byEpisode[contractEps[2].ID]; !ok {
+		t.Fatalf("anime progress missing ep3")
+	} else {
+		assertProgress(item, 89, true, "anime progress ep3")
+	}
+
+	// —— 两用户隔离：B 读不到 A 的已看状态，可独立写入 ——
+	if resp, view := getEpisode(contractEps[2].ID, tokenB); resp.Code != 0 {
+		t.Fatalf("GET B isolated progress: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 0, false, "user B must not see user A progress")
+	}
+	bAnimeResp := do(http.MethodGet, "/api/progress/anime/"+strconv.FormatInt(contractAnimeID, 10), tokenB, nil)
+	if bAnimeResp.Code != 0 {
+		t.Fatalf("GET anime progress B: expected code 0, got %d", bAnimeResp.Code)
+	}
+	var bAnimeItems []progressView
+	if err := json.Unmarshal(bAnimeResp.Data, &bAnimeItems); err != nil {
+		t.Fatalf("decode B anime progress: %v data=%s", err, bAnimeResp.Data)
+	}
+	if len(bAnimeItems) != 0 {
+		t.Fatalf("user B anime progress should be empty before own writes, got %#v", bAnimeItems)
+	}
+	if item := findContinue(getContinue(tokenB), contractAnimeID); item != nil {
+		t.Fatalf("user B continue must not include user A anime: %#v", item)
+	}
+	assertOKNull(postManual(contractEps[2].ID, tokenB), "user B independent manual mark")
+	if resp, view := getEpisode(contractEps[2].ID, tokenB); resp.Code != 0 {
+		t.Fatalf("GET B after own mark: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 0, true, "user B independent watched")
+	}
+	if resp, view := getEpisode(contractEps[2].ID, tokenA); resp.Code != 0 {
+		t.Fatalf("GET A after B mark: expected code 0, got %d", resp.Code)
+	} else {
+		assertProgress(view, 89, true, "user A progress unchanged after B mark")
+	}
+
+	// —— 真实 continue 路由：优先进行中，再第一个未看，全部标记后移除 ——
+	assertOKNull(postReport(continueEps[1].ID, tokenA, 50, false), "seed in-progress episode 2")
+	if item := findContinue(getContinue(tokenA), continueAnimeID); item == nil {
+		t.Fatalf("continue should include in-progress anime %d", continueAnimeID)
+	} else if item.Episode.ID != continueEps[1].ID || item.Position != 50 || item.Watched {
+		t.Fatalf("continue should prefer in-progress ep2 pos=50: %#v", item)
+	}
+	assertOKNull(postManual(continueEps[1].ID, tokenA), "mark in-progress episode watched")
+	if item := findContinue(getContinue(tokenA), continueAnimeID); item == nil {
+		t.Fatalf("continue should fall back to first unwatched after marking ep2")
+	} else if item.Episode.ID != continueEps[0].ID {
+		t.Fatalf("continue should pick first unwatched ep1, got episode=%d pos=%d watched=%v",
+			item.Episode.ID, item.Position, item.Watched)
+	}
+	assertOKNull(postManual(continueEps[0].ID, tokenA), "mark first unwatched episode")
+	if item := findContinue(getContinue(tokenA), continueAnimeID); item == nil {
+		t.Fatalf("continue should pick remaining unwatched ep3")
+	} else if item.Episode.ID != continueEps[2].ID {
+		t.Fatalf("continue should pick ep3, got episode=%d", item.Episode.ID)
+	}
+	assertOKNull(postManual(continueEps[2].ID, tokenA), "mark last remaining episode")
+	if item := findContinue(getContinue(tokenA), continueAnimeID); item != nil {
+		t.Fatalf("fully watched anime must be removed from continue: %#v", item)
+	}
+}

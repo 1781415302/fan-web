@@ -3,7 +3,7 @@ import Artplayer from 'artplayer'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { ApiError } from '../api'
+import { ApiError, TOKEN_STORAGE_KEY } from '../api'
 import {
   getStreamUrl,
   getSubtitleTracks,
@@ -32,6 +32,11 @@ const loading = ref(true)
 const error = ref('')
 const playerError = ref('')
 const progressError = ref('')
+// 手动「标为已看完」：在途 episode ID 需要驱动按钮文案，故用整体替换的响应式 Map；
+// 值是该次登记独有的标识，请求结束时只能释放自己登记的条目（会话切换后旧请求不得放开新请求的在途状态）。
+// 已确认 ID 仅用于与加载结果、自动上报响应取 watched 并集，随组件卸载清空。
+const markingEpisodeIds = ref(new Map<number, symbol>())
+const manualWatchedError = ref('')
 const downloadError = ref('')
 const { downloadingId, downloadEpisode } = useDownload()
 const statusMessage = ref('')
@@ -57,6 +62,9 @@ let player: Artplayer | null = null
 let activeEpisode: Episode | null = null
 let progressTimer: ReturnType<typeof setInterval> | undefined
 let loadSerial = 0
+let playerSerial = 0
+let unmounted = false
+const confirmedWatchedIds = new Set<number>()
 let reportChain: Promise<void> = Promise.resolve()
 
 // 媒体票据有效期 12h（backend mediaTokenTTL），过期后 stream/subtitle 会返回
@@ -88,6 +96,12 @@ const currentStatus = computed(() => {
   if (currentProgress.value?.watched) return '已看'
   if ((currentProgress.value?.position || 0) > 0) return '进行中'
   return '未看'
+})
+const isCurrentMarking = computed(() => markingEpisodeIds.value.has(episodeId.value))
+const markWatchedLabel = computed(() => {
+  if (currentProgress.value?.watched) return '已看完'
+  if (isCurrentMarking.value) return '标记中…'
+  return '标为已看完'
 })
 
 function formatTime(value: number) {
@@ -125,6 +139,24 @@ function startProgressTimer() {
   }, 10_000)
 }
 
+function currentSessionToken() {
+  return window.localStorage.getItem(TOKEN_STORAGE_KEY)
+}
+
+// 本页加载时（load()）的登录会话。所有进度写操作（自动保存、退出最终保存、手动标记）都绑定它：
+// 另一标签页换了账号后，旧页不得再用新账号的凭据发请求，响应也不得再写 UI。
+let loadedSessionToken: string | null = currentSessionToken()
+function isLoadedSessionCurrent(token: string | null) {
+  return currentSessionToken() === token
+}
+
+// 显式携带绑定会话的 token 发送进度（无 token 的会话沿用默认行为），请求不会再被换成新账号的凭据。
+function sendProgress(episodeId: number, position: number, watched: boolean, sessionToken: string | null) {
+  return sessionToken
+    ? reportProgress(episodeId, position, watched, sessionToken)
+    : reportProgress(episodeId, position, watched)
+}
+
 function updateProgressState(id: number, position: number, watched: boolean) {
   const next = new Map(progressByEpisode.value)
   next.set(id, {
@@ -140,18 +172,46 @@ function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched
   const position = Math.max(0, Math.floor(Number.isFinite(instance.currentTime) ? instance.currentTime : 0))
   const duration = Number.isFinite(instance.duration) ? instance.duration : 0
   const watched = forceWatched || (duration > 0 && position / duration >= 0.9)
+  return enqueueProgressReport(episode, position, watched, loadSerial)
+}
 
+// 所有进度保存（含销毁时的最终保存）都经同一串行队列，保证同一集不会乱序覆盖。
+// serial 为发起保存时所属的加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
+function enqueueProgressReport(episode: Episode, position: number, watched: boolean, serial: number) {
+  // 绑定本页加载时的登录会话（与 api 请求拦截器同源）：入队时、发送前都要求当前会话仍是它，
+  // 否则丢弃这次保存，不发请求也不写 UI；响应返回后会话已变同样不写 UI（成功/失败一样）。
+  const sessionToken = loadedSessionToken
+  if (!isLoadedSessionCurrent(sessionToken)) return reportChain
   reportChain = reportChain
     .catch(() => undefined)
     .then(async () => {
+      if (!isLoadedSessionCurrent(sessionToken)) return
       try {
-        await reportProgress(episode.id, position, watched)
+        await sendProgress(episode.id, position, watched, sessionToken)
+        if (unmounted || !isLoadedSessionCurrent(sessionToken)) return
+        // 服务端 watched 只会 0→1：已看上报成功即记为已确认，供之后（可能读到旧库的）加载结果取并集。
+        if (watched) confirmedWatchedIds.add(episode.id)
+        if (serial !== loadSerial) {
+          // 切集后到达的旧集成功响应：仍是同一番剧且该集在当前列表中时，按集 ID 并入 watched=true；
+          // 不写 position（可能旧于新页加载的进度）、不动 progressError，异番响应丢弃。
+          if (watched && episode.anime_id === animeId.value && episodes.value.some((item) => item.id === episode.id)) {
+            const existing = progressByEpisode.value.get(episode.id)
+            if (!existing?.watched) updateProgressState(episode.id, existing?.position ?? 0, true)
+          }
+          return
+        }
         // 服务端 UpsertProgress 的 watched 只会 0→1 不回退；本地覆写时也要取并集，
         // 否则回看（拖回 90% 之前）会错误地把已看状态覆写为未看。
+        // 本组件已确认的手动标记同样并入，避免迟到的自动上报把已看降回未看。
         const existing = progressByEpisode.value.get(episode.id)
-        updateProgressState(episode.id, position, existing?.watched || watched)
+        updateProgressState(
+          episode.id,
+          position,
+          existing?.watched || watched || confirmedWatchedIds.has(episode.id),
+        )
         progressError.value = ''
       } catch (e: unknown) {
+        if (serial !== loadSerial || !isLoadedSessionCurrent(sessionToken)) return
         progressError.value = e instanceof ApiError ? e.message : '播放进度保存失败'
       }
     })
@@ -245,10 +305,11 @@ function destroyPlayer() {
   const oldPlayer = player
   const currentTime = Number.isFinite(oldPlayer.currentTime) ? oldPlayer.currentTime : 0
   if (activeEpisode && currentTime >= 1) {
-    // 卸载时仅把最后播放位置上报服务端，不再回写响应式状态，避免组件卸载后的竞态写状态。
+    // 销毁时把最后播放位置上报服务端；卸载后的响应不写响应式状态，避免竞态写状态。
     const duration = Number.isFinite(oldPlayer.duration) ? oldPlayer.duration : 0
     const watched = duration > 0 && currentTime / duration >= 0.9
-    void reportProgress(activeEpisode.id, Math.max(0, Math.floor(currentTime)), watched).catch(() => undefined)
+    // 走串行队列并沿用播放器创建时的加载序号（此时 loadSerial 已递增），按旧集响应处理。
+    void enqueueProgressReport(activeEpisode, Math.max(0, Math.floor(currentTime)), watched, playerSerial)
   }
   player = null
   activeEpisode = null
@@ -376,6 +437,7 @@ function createPlayer(episode: Episode) {
 
   player = instance
   activeEpisode = episode
+  playerSerial = loadSerial
   activeSubtitleTrack = defaultSubtitle?.track_number ?? null
   instance.playbackRate = playbackRate.value
   applySubtitleFontSize(instance)
@@ -463,12 +525,38 @@ function escapeTrackLabel(label: string) {
     .replace(/'/g, '&#39;')
 }
 
+// 本组件已确认的手动标记与加载响应取 watched 并集（迟到的 GET 可能早于 POST 确认）。
+// 仅合并响应所属番剧的集；position 仍以响应为准，缺席才用 0。
+function mergeConfirmedWatched(progressMap: Map<number, AnimeProgress>, loadedEpisodes: Episode[]) {
+  for (const episode of loadedEpisodes) {
+    if (!confirmedWatchedIds.has(episode.id)) continue
+    const existing = progressMap.get(episode.id)
+    if (existing?.watched) continue
+    progressMap.set(episode.id, {
+      episode_id: episode.id,
+      position: existing?.position ?? 0,
+      watched: true,
+      updated_at: existing?.updated_at ?? new Date().toISOString(),
+    })
+  }
+  return progressMap
+}
+
 async function load() {
   const serial = ++loadSerial
+  // 先销毁旧播放器（其最终保存仍绑定旧会话），再把本页会话更新为当前登录会话。
   destroyPlayer()
+  const sessionToken = currentSessionToken()
+  if (sessionToken !== loadedSessionToken) {
+    // 会话变了：旧会话的已确认/在途标记不得带入新账号的页面。
+    loadedSessionToken = sessionToken
+    confirmedWatchedIds.clear()
+    markingEpisodeIds.value = new Map()
+  }
   loading.value = true
   error.value = ''
   playerError.value = ''
+  manualWatchedError.value = ''
 
   if (!Number.isInteger(animeId.value) || animeId.value <= 0 || !Number.isInteger(episodeId.value) || episodeId.value <= 0) {
     error.value = '无效的观看地址'
@@ -492,7 +580,10 @@ async function load() {
     mediaToken.value = media.token
     mediaTokenExpiresAt = new Date(media.expires_at).getTime()
     scheduleMediaTokenRefresh(mediaTokenExpiresAt)
-    progressByEpisode.value = new Map(progressList.map((progress) => [progress.episode_id, progress]))
+    progressByEpisode.value = mergeConfirmedWatched(
+      new Map(progressList.map((progress) => [progress.episode_id, progress])),
+      currentEpisodes,
+    )
     const selectedEpisode = currentEpisodes.find((episode) => episode.id === episodeId.value)
     if (!selectedEpisode) {
       error.value = currentEpisodes.length ? '集数不存在' : '暂无可播放集数，请先扫描视频文件'
@@ -542,6 +633,64 @@ async function handleDownload() {
   }
 }
 
+function manualWatchedErrorMessage(e: unknown) {
+  if (e instanceof ApiError) {
+    if (e.code === 1002) return '标记失败：该集已不存在，请刷新页面后重试'
+    return `标记失败：${e.message}`
+  }
+  return '标记失败：网络异常或请求超时，请稍后重试'
+}
+
+// 只释放本次请求自己登记的在途条目；条目已被清空或被新登记取代时不动。
+function releaseMarking(id: number, registration: symbol) {
+  if (markingEpisodeIds.value.get(id) !== registration) return
+  const next = new Map(markingEpisodeIds.value)
+  next.delete(id)
+  markingEpisodeIds.value = next
+}
+
+// 手动将当前集标为已看完：固定提交 position=0（服务端保留既有正断点，watched 取最大值），
+// 不改变播放器位置/播放状态，不依赖自动上报链；请求错误在此消费，不抛给 UI。
+async function markCurrentEpisodeWatched(): Promise<void> {
+  const episode = currentEpisode.value
+  if (unmounted || loading.value || !anime.value || !episode) return
+  if (episode.anime_id !== animeId.value || !Number.isInteger(episode.id) || episode.id <= 0) return
+  const id = episode.id
+  if (confirmedWatchedIds.has(id) || progressByEpisode.value.get(id)?.watched) return
+  if (markingEpisodeIds.value.has(id)) return
+
+  // 绑定本页加载时的登录会话：发送前会话已变（如另一标签页换了账号）则不发请求、不写 UI。
+  const sessionToken = loadedSessionToken
+  if (!isLoadedSessionCurrent(sessionToken)) return
+
+  const serial = loadSerial
+  manualWatchedError.value = ''
+  const registration = Symbol('mark')
+  markingEpisodeIds.value = new Map(markingEpisodeIds.value).set(id, registration)
+  try {
+    await sendProgress(id, 0, true, sessionToken)
+  } catch (e: unknown) {
+    if (unmounted) return
+    releaseMarking(id, registration)
+    // 错误文案按加载序号隔离：切集后旧请求的失败不提示到新集；会话已变也不提示。
+    if (serial === loadSerial && isLoadedSessionCurrent(sessionToken)) {
+      manualWatchedError.value = manualWatchedErrorMessage(e)
+    }
+    return
+  }
+  if (unmounted) return
+  const sessionChanged = !isLoadedSessionCurrent(sessionToken)
+  releaseMarking(id, registration)
+  // 会话已变：只释放在途标记，不确认已看、不写列表。
+  if (sessionChanged) return
+  confirmedWatchedIds.add(id)
+  // 集 ID 全局唯一：仅当该集仍在当前已加载列表中才更新其行，切集/换番后不会写成别集状态。
+  if (episodes.value.some((item) => item.id === id)) {
+    const existing = progressByEpisode.value.get(id)
+    updateProgressState(id, existing?.position ?? 0, true)
+  }
+}
+
 function changeEpisode(offset: number) {
   const nextEpisode = episodes.value[currentIndex.value + offset]
   if (nextEpisode) navigateToEpisode(nextEpisode.id)
@@ -550,7 +699,10 @@ function changeEpisode(offset: number) {
 watch([animeId, episodeId], () => void load(), { immediate: true })
 
 onBeforeUnmount(() => {
+  unmounted = true
   ++loadSerial
+  markingEpisodeIds.value = new Map()
+  confirmedWatchedIds.clear()
   destroyPlayer()
 })
 </script>
@@ -593,6 +745,18 @@ onBeforeUnmount(() => {
             </select>
           </label>
           <label class="episode-select-label">
+            <span>观看状态</span>
+            <button
+              type="button"
+              class="action-btn"
+              data-testid="mark-episode-watched"
+              :disabled="loading || !currentEpisode || currentProgress?.watched === true || isCurrentMarking"
+              @click="markCurrentEpisodeWatched"
+            >
+              {{ markWatchedLabel }}
+            </button>
+          </label>
+          <label class="episode-select-label">
             <span>下载本集</span>
             <button type="button" class="action-btn" :disabled="loading || !currentEpisode || downloadingId === episodeId" @click="handleDownload">
               {{ downloadingId === episodeId ? '下载中...' : '下载' }}
@@ -614,6 +778,7 @@ onBeforeUnmount(() => {
           <p v-if="playerError" class="error-msg" role="alert">{{ playerError }}</p>
           <p v-if="downloadError" class="error-msg" role="alert">{{ downloadError }}</p>
           <p v-if="progressError" class="progress-error" role="alert">{{ progressError }}</p>
+          <p v-if="manualWatchedError" class="progress-error" role="alert" data-testid="mark-episode-watched-error">{{ manualWatchedError }}</p>
         </section>
 
         <aside class="episode-panel" aria-label="集数列表">

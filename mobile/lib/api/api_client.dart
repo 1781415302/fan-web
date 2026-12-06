@@ -81,7 +81,7 @@ class ApiClient {
     ResponseInterceptorHandler handler,
   ) {
     if (response.statusCode == 401) {
-      _notifyUnauthorized();
+      _notifyUnauthorizedFor(response.requestOptions);
       handler.reject(_errorFor(response, const ApiException(2001, '登录状态已失效')));
       return;
     }
@@ -112,7 +112,7 @@ class ApiClient {
 
     final exception = ApiException(code, message);
     if (code == 2001) {
-      _notifyUnauthorized();
+      _notifyUnauthorizedFor(response.requestOptions);
     }
     handler.reject(_errorFor(response, exception));
   }
@@ -129,8 +129,9 @@ class ApiClient {
     // 反代或旧服务返回的裸 401（以及 401 包着业务码 2001 的响应）同样必须
     // 触发 onUnauthorized，否则用户会一直卡在已失效的会话里。
     final response = error.response;
-    if (response?.statusCode == 401 || _isUnauthorizedEnvelope(response?.data)) {
-      _notifyUnauthorized();
+    if (response?.statusCode == 401 ||
+        _isUnauthorizedEnvelope(response?.data)) {
+      _notifyUnauthorizedFor(error.requestOptions);
     }
     handler.next(error);
   }
@@ -155,7 +156,20 @@ class ApiClient {
     );
   }
 
-  void _notifyUnauthorized() {
+  // 仅当失败请求实际使用的服务端与 Authorization 仍是当前会话时才触发登出：
+  // 换账号/换服务器前发出的旧请求迟到返回 401/2001，只把错误交给调用方，
+  // 不能清掉新会话。无 token 请求在当前也无 token 时视为同一会话（保持原行为）。
+  void _notifyUnauthorizedFor(RequestOptions options) {
+    if (options.baseUrl != _dio.options.baseUrl) {
+      return;
+    }
+    final token = _token;
+    final currentAuthorization = token == null || token.isEmpty
+        ? null
+        : 'Bearer $token';
+    if (options.headers['Authorization'] != currentAuthorization) {
+      return;
+    }
     onUnauthorized?.call();
   }
 
