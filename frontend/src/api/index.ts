@@ -38,7 +38,7 @@ api.interceptors.response.use(
   },
   (error: unknown) => {
     if (axios.isAxiosError(error) && error.response) {
-      if (error.response.status === 401) {
+      if (error.response.status === 401 && isCurrentSessionRequest(error.config)) {
         clearStoredToken()
         redirectToLogin()
       }
@@ -69,6 +69,9 @@ function handleUnauthorized(response: AxiosResponse<unknown>) {
   if (!isUnauthenticatedResponse(response.data)) {
     return
   }
+  if (!isCurrentSessionRequest(response.config)) {
+    return
+  }
   clearStoredToken()
   redirectToLogin()
 }
@@ -78,6 +81,19 @@ function isUnauthenticatedResponse(data: unknown): boolean {
     return false
   }
   return data.code === 2001
+}
+
+// 失败请求是否仍属于当前登录会话：请求拦截器在发送时把当时的 token 写进 Authorization，
+// 因此比较它与现在存储的 token。换账号后，旧账号的请求迟到返回 401/2001，
+// 只把错误交给调用方，不清除新账号的凭据、不跳登录页。
+// 发送时无 token 的请求：此后若已有（新登录的）token，同样不属于当前会话；
+// 仍无 token 时保持原行为。
+function isCurrentSessionRequest(config: { headers?: unknown } | undefined): boolean {
+  const headers = config?.headers as { Authorization?: unknown } | undefined
+  const sent = typeof headers?.Authorization === 'string' ? headers.Authorization : undefined
+  const stored = localStorage.getItem(TOKEN_STORAGE_KEY)
+  const current = stored ? `Bearer ${stored}` : undefined
+  return sent === current
 }
 
 function clearStoredToken() {

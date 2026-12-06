@@ -987,6 +987,55 @@ describe('WatchView manual watched', () => {
       second.unmount()
     })
 
+    async function markAsAThenAsB() {
+      const wrapper = await mountAs('token-A')
+      const ackA = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => ackA.promise)
+      await markButton(wrapper).trigger('click')
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+
+      loginAs('token-B')
+      await switchRoute('7')
+      await switchRoute('3')
+      const ackB = deferred<void>()
+      mocks.reportProgress.mockImplementationOnce(() => ackB.promise)
+      await markButton(wrapper).trigger('click')
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(2)
+      expect(markButton(wrapper).text()).toBe('标记中…')
+      return { wrapper, ackA, ackB }
+    }
+
+    it("A's late success does not release B's in-flight mark of the same episode", async () => {
+      const { wrapper, ackA, ackB } = await markAsAThenAsB()
+      ackA.resolve()
+      await flushPromises()
+      expect(markButton(wrapper).text()).toBe('标记中…')
+      expect(markButton(wrapper).attributes('disabled')).toBeDefined()
+      await markButton(wrapper).trigger('click')
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(2)
+      expect(wrapper.find('.watch-state').text()).toBe('未看')
+
+      ackB.resolve()
+      await flushPromises()
+      expect(markButton(wrapper).text()).toBe('已看完')
+      wrapper.unmount()
+    })
+
+    it("A's late failure does not release B's in-flight mark of the same episode", async () => {
+      const { wrapper, ackA, ackB } = await markAsAThenAsB()
+      ackA.reject(new ApiError(5000, 'boom'))
+      await flushPromises()
+      expect(markButton(wrapper).text()).toBe('标记中…')
+      await markButton(wrapper).trigger('click')
+      expect(mocks.reportProgress).toHaveBeenCalledTimes(2)
+      expect(wrapper.find('[data-testid="mark-episode-watched-error"]').exists()).toBe(false)
+
+      ackB.resolve()
+      await flushPromises()
+      expect(markButton(wrapper).text()).toBe('已看完')
+      wrapper.unmount()
+    })
+
     it('reloading after the session changed rebinds to B and drops A confirmations', async () => {
       const wrapper = await mountAs('token-A')
       await markButton(wrapper).trigger('click')

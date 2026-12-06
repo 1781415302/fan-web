@@ -32,9 +32,10 @@ const loading = ref(true)
 const error = ref('')
 const playerError = ref('')
 const progressError = ref('')
-// 手动「标为已看完」：在途 episode ID 需要驱动按钮文案，故用整体替换的响应式 Set；
+// 手动「标为已看完」：在途 episode ID 需要驱动按钮文案，故用整体替换的响应式 Map；
+// 值是该次登记独有的标识，请求结束时只能释放自己登记的条目（会话切换后旧请求不得放开新请求的在途状态）。
 // 已确认 ID 仅用于与加载结果、自动上报响应取 watched 并集，随组件卸载清空。
-const markingEpisodeIds = ref(new Set<number>())
+const markingEpisodeIds = ref(new Map<number, symbol>())
 const manualWatchedError = ref('')
 const downloadError = ref('')
 const { downloadingId, downloadEpisode } = useDownload()
@@ -543,7 +544,7 @@ async function load() {
     // 会话变了：旧会话的已确认/在途标记不得带入新账号的页面。
     loadedSessionToken = sessionToken
     confirmedWatchedIds.clear()
-    markingEpisodeIds.value = new Set()
+    markingEpisodeIds.value = new Map()
   }
   loading.value = true
   error.value = ''
@@ -633,6 +634,14 @@ function manualWatchedErrorMessage(e: unknown) {
   return '标记失败：网络异常或请求超时，请稍后重试'
 }
 
+// 只释放本次请求自己登记的在途条目；条目已被清空或被新登记取代时不动。
+function releaseMarking(id: number, registration: symbol) {
+  if (markingEpisodeIds.value.get(id) !== registration) return
+  const next = new Map(markingEpisodeIds.value)
+  next.delete(id)
+  markingEpisodeIds.value = next
+}
+
 // 手动将当前集标为已看完：固定提交 position=0（服务端保留既有正断点，watched 取最大值），
 // 不改变播放器位置/播放状态，不依赖自动上报链；请求错误在此消费，不抛给 UI。
 async function markCurrentEpisodeWatched(): Promise<void> {
@@ -649,14 +658,13 @@ async function markCurrentEpisodeWatched(): Promise<void> {
 
   const serial = loadSerial
   manualWatchedError.value = ''
-  markingEpisodeIds.value = new Set(markingEpisodeIds.value).add(id)
+  const registration = Symbol('mark')
+  markingEpisodeIds.value = new Map(markingEpisodeIds.value).set(id, registration)
   try {
     await reportProgress(id, 0, true)
   } catch (e: unknown) {
     if (unmounted) return
-    const next = new Set(markingEpisodeIds.value)
-    next.delete(id)
-    markingEpisodeIds.value = next
+    releaseMarking(id, registration)
     // 错误文案按加载序号隔离：切集后旧请求的失败不提示到新集；会话已变也不提示。
     if (serial === loadSerial && isLoadedSessionCurrent(sessionToken)) {
       manualWatchedError.value = manualWatchedErrorMessage(e)
@@ -665,9 +673,7 @@ async function markCurrentEpisodeWatched(): Promise<void> {
   }
   if (unmounted) return
   const sessionChanged = !isLoadedSessionCurrent(sessionToken)
-  const next = new Set(markingEpisodeIds.value)
-  next.delete(id)
-  markingEpisodeIds.value = next
+  releaseMarking(id, registration)
   // 会话已变：只释放在途标记，不确认已看、不写列表。
   if (sessionChanged) return
   confirmedWatchedIds.add(id)
@@ -688,7 +694,7 @@ watch([animeId, episodeId], () => void load(), { immediate: true })
 onBeforeUnmount(() => {
   unmounted = true
   ++loadSerial
-  markingEpisodeIds.value = new Set()
+  markingEpisodeIds.value = new Map()
   confirmedWatchedIds.clear()
   destroyPlayer()
 })
