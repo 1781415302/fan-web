@@ -8,6 +8,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:fan_web/api/api_client.dart';
 import 'package:fan_web/api/media_api.dart';
 import 'package:fan_web/models/anime.dart';
 import 'package:fan_web/models/download.dart';
@@ -29,7 +30,7 @@ const _authedState = AuthState.authenticated(
 class _StreamStubAdapter implements HttpClientAdapter {
   _StreamStubAdapter(this.handler);
 
-  final ResponseBody Function(RequestOptions options) handler;
+  final FutureOr<ResponseBody> Function(RequestOptions options) handler;
   final List<RequestOptions> requests = [];
 
   @override
@@ -51,8 +52,29 @@ class _FakeAuthNotifier extends AuthNotifier {
 
   final AuthState fixed;
 
+  // 下载 401 / 2001 触发的登录失效次数（只记录，不改状态）。
+  int unauthorizedCalls = 0;
+
   @override
   AuthState build() => fixed;
+
+  void setAuth(AuthState next) => state = next;
+
+  @override
+  void onUnauthorized() {
+    unauthorizedCalls++;
+  }
+}
+
+/// 已配置与登录态相同 URL 和 token 的 ApiClient（契约 5.7 T10-5）。
+ApiClient _clientFor(AuthState auth) {
+  final client = ApiClient();
+  final serverUrl = auth.serverUrl;
+  if (serverUrl != null) {
+    client.configure(serverUrl);
+  }
+  client.setToken(auth.token);
+  return client;
 }
 
 final _probeProvider = Provider<Ref>((ref) => ref);
@@ -100,6 +122,214 @@ String _expectedDir(String root, String serverUrl) {
   return '$root/downloads/${digest.substring(0, 16)}';
 }
 
+const _authOtherUser = AuthState.authenticated(
+  user: User(id: 2, username: 'other', isAdmin: false, createdAt: ''),
+  token: 'jwt-b',
+  serverUrl: _serverUrl,
+  generation: 1,
+);
+
+/// 轮询等待条件成立（真实 IO 与 Dio 异步链，不依赖固定延时）。
+Future<void> _until(bool Function() condition, {String reason = ''}) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('等待超时：$reason');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+/// 可控流响应：先推送 [first]，之后由测试决定继续推送、关闭或保持挂起。
+ResponseBody _controlledBody(
+  StreamController<Uint8List> controller, {
+  required int status,
+  required int total,
+  List<int> first = const [1, 2, 3, 4],
+}) {
+  controller.add(Uint8List.fromList(first));
+  return ResponseBody(
+    controller.stream,
+    status,
+    headers: {
+      'content-type': ['application/octet-stream'],
+      'content-length': ['$total'],
+    },
+  );
+}
+
+ResponseBody _fullBody(List<int> bytes) => _bytesBody(
+  bytes,
+  status: 200,
+  headers: {
+    'content-type': ['application/octet-stream'],
+    'content-length': ['${bytes.length}'],
+  },
+);
+
+int _episodeIdOf(String path) {
+  final match = RegExp(r'/episodes/(\d+)/download').firstMatch(path);
+  return match == null ? -1 : int.parse(match.group(1)!);
+}
+
+/// 本机回环 HTTP 桩（仅 127.0.0.1，替代真实下载）：DownloadNotifier 内部自建 Dio，
+/// 只能经回环服务注入响应。记录每个请求的集 ID、票据与 Range。
+class _LocalServer {
+  _LocalServer._(this._server) {
+    _server.listen((request) async {
+      requests.add((
+        episodeId: _episodeIdOf(request.uri.path),
+        authorization: request.headers.value('authorization'),
+        range: request.headers.value('range'),
+      ));
+      try {
+        await (onRequest ?? _respondBytes)(request);
+      } catch (_) {
+        // 客户端取消导致的写入失败不影响断言。
+      }
+    });
+  }
+
+  final HttpServer _server;
+  final List<({int episodeId, String? authorization, String? range})>
+  requests = [];
+  Future<void> Function(HttpRequest request)? onRequest;
+
+  String get url => 'http://127.0.0.1:${_server.port}';
+
+  static Future<_LocalServer> start() async {
+    return _LocalServer._(
+      await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+    );
+  }
+
+  static Future<void> _respondBytes(HttpRequest request) async {
+    final response = request.response;
+    response.headers.contentType = ContentType.binary;
+    response.contentLength = 3;
+    response.add([1, 2, 3]);
+    await response.close();
+  }
+
+  Future<void> close() => _server.close(force: true);
+}
+
+AuthState _authAt(String serverUrl, {int userId = 1, String token = 'jwt-token'}) {
+  return AuthState.authenticated(
+    user: User(id: userId, username: 'u$userId', isAdmin: false, createdAt: ''),
+    token: token,
+    serverUrl: serverUrl,
+    generation: userId,
+  );
+}
+
+class _ProviderHarness {
+  _ProviderHarness({
+    required this.container,
+    required this.server,
+    required this.tempDir,
+    required this.apiClient,
+  });
+
+  final ProviderContainer container;
+  final _LocalServer server;
+  final Directory tempDir;
+  final ApiClient apiClient;
+
+  DownloadNotifier get notifier => container.read(downloadProvider.notifier);
+  Map<DownloadKey, DownloadTaskState> get state =>
+      container.read(downloadProvider);
+  _FakeAuthNotifier get auth =>
+      container.read(authProvider.notifier) as _FakeAuthNotifier;
+
+  void switchTo(AuthState next) {
+    apiClient.configure(next.serverUrl!);
+    apiClient.setToken(next.token);
+    auth.setAuth(next);
+  }
+
+  Future<void> dispose() async {
+    container.dispose();
+    await server.close();
+    try {
+      await tempDir.delete(recursive: true);
+    } catch (_) {
+      // 临时目录清理失败不影响断言。
+    }
+  }
+}
+
+Future<_ProviderHarness> _setUpProvider({
+  Future<String> Function(String tempPath)? root,
+  Future<void> Function(String root, String serverUrl)? seed,
+}) async {
+  final tempDir = await Directory.systemTemp.createTemp('dl_provider_test_');
+  final server = await _LocalServer.start();
+  if (seed != null) {
+    await seed(tempDir.path, server.url);
+  }
+  final authState = _authAt(server.url);
+  final apiClient = _clientFor(authState);
+  final container = ProviderContainer(
+    // 关闭 Riverpod 自动重试：根目录不可用立即暴露为错误，不进入退避重试。
+    retry: (_, _) => null,
+    overrides: [
+      downloadsRootProvider.overrideWith(
+        (ref) => root == null ? tempDir.path : root(tempDir.path),
+      ),
+      authProvider.overrideWith(() => _FakeAuthNotifier(authState)),
+      apiClientProvider.overrideWithValue(apiClient),
+    ],
+  );
+  // app-scope provider：保持监听，避免测试中途被回收。
+  container.listen(downloadProvider, (_, _) {});
+  return _ProviderHarness(
+    container: container,
+    server: server,
+    tempDir: tempDir,
+    apiClient: apiClient,
+  );
+}
+
+Future<void> _seedRecords(
+  String root,
+  List<DownloadRecord> records, {
+  bool writeFiles = true,
+}) async {
+  for (final record in records) {
+    final dir = _expectedDir(root, record.serverUrl);
+    await Directory(dir).create(recursive: true);
+    if (writeFiles) {
+      await File('$dir/${record.fileName}').writeAsBytes(
+        List<int>.filled(record.fileSize, 7),
+      );
+    }
+  }
+  await Directory('$root/downloads').create(recursive: true);
+  await File(
+    '$root/downloads/index.json',
+  ).writeAsString(DownloadIndexCodec.encode(records));
+}
+
+DownloadRecord _record(
+  String serverUrl, {
+  required int animeId,
+  required int episodeId,
+  required int epNumber,
+  int fileSize = 3,
+}) {
+  return DownloadRecord(
+    serverUrl: serverUrl,
+    animeId: animeId,
+    episodeId: episodeId,
+    epNumber: epNumber,
+    animeTitle: _animeTitle,
+    fileName: '${animeId}_$episodeId.mp4',
+    fileSize: fileSize,
+    completedAt: '2026-09-06T21:00:00.000',
+  );
+}
+
 class _Harness {
   _Harness({
     required this.container,
@@ -107,6 +337,7 @@ class _Harness {
     required this.adapter,
     required this.states,
     required this.tempDir,
+    required this.apiClient,
   });
 
   final ProviderContainer container;
@@ -114,6 +345,20 @@ class _Harness {
   final _StreamStubAdapter adapter;
   final List<MapEntry<DownloadKey, DownloadTaskState>> states;
   final Directory tempDir;
+  final ApiClient apiClient;
+
+  _FakeAuthNotifier get auth =>
+      container.read(authProvider.notifier) as _FakeAuthNotifier;
+
+  /// 切换会话：先切换全局客户端地址与票据，再切换登录态（与 AuthNotifier 顺序一致）。
+  void switchTo(AuthState next) {
+    final serverUrl = next.serverUrl;
+    if (serverUrl != null) {
+      apiClient.configure(serverUrl);
+    }
+    apiClient.setToken(next.token);
+    auth.setAuth(next);
+  }
 
   DownloadTaskState? stateFor(int episodeId) {
     for (var i = states.length - 1; i >= 0; i--) {
@@ -137,17 +382,24 @@ class _Harness {
 }
 
 Future<_Harness> _setUp({
-  required ResponseBody Function(RequestOptions options) handler,
+  required FutureOr<ResponseBody> Function(RequestOptions options) handler,
   AuthState authState = _authedState,
   Duration stallTimeout = const Duration(seconds: 60),
+  Future<String> Function(String tempPath)? root,
 }) async {
   final tempDir = await Directory.systemTemp.createTemp('dl_test_');
   final adapter = _StreamStubAdapter(handler);
   final dio = Dio()..httpClientAdapter = adapter;
+  final apiClient = _clientFor(authState);
   final container = ProviderContainer(
+    // 关闭 Riverpod 自动重试：根目录不可用立即暴露为错误，不进入退避重试。
+    retry: (_, _) => null,
     overrides: [
-      downloadsRootProvider.overrideWith((ref) async => tempDir.path),
+      downloadsRootProvider.overrideWith(
+        (ref) => root == null ? tempDir.path : root(tempDir.path),
+      ),
       authProvider.overrideWith(() => _FakeAuthNotifier(authState)),
+      apiClientProvider.overrideWithValue(apiClient),
     ],
   );
   final ref = container.read(_probeProvider);
@@ -166,6 +418,7 @@ Future<_Harness> _setUp({
     adapter: adapter,
     states: states,
     tempDir: tempDir,
+    apiClient: apiClient,
   );
 }
 
@@ -949,6 +1202,981 @@ void main() {
         expect(await part.exists(), isFalse);
       } finally {
         await harness.dispose();
+      }
+    });
+  });
+  group('FWD 下载引擎：作业取消令牌、会话归属与提交', () {
+    test('准备阶段取消：0 请求、回 idle、job.done 完成且不写 .part', () async {
+      final gate = Completer<String>();
+      final harness = await _setUp(
+        root: (_) => gate.future,
+        handler: (options) => _fullBody([1, 2, 3]),
+      );
+      try {
+        final enqueued = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        await pumpEventQueue();
+        expect(harness.stateFor(23)?.status, DownloadStatus.queued);
+        final cancelled = harness.downloader.cancel(_serverUrl, 23);
+        gate.complete(harness.tempDir.path);
+        await cancelled;
+        await enqueued.timeout(const Duration(seconds: 5));
+
+        expect(harness.adapter.requests, isEmpty);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+        expect(
+          harness.downloader.entry(const DownloadKey(_serverUrl, 23)),
+          isNull,
+        );
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        expect(await File('$dir/9_23.mp4.part').exists(), isFalse);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('排队中取消：未创建网络请求的任务 0 请求', () async {
+      final controller = StreamController<Uint8List>();
+      final harness = await _setUp(
+        handler: (options) =>
+            _controlledBody(controller, status: 200, total: 8),
+      );
+      try {
+        final first = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final second = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(id: 24, epNumber: 2),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.adapter.requests.length == 1,
+          reason: '第一集发出请求',
+        );
+        await harness.downloader.cancel(_serverUrl, 24);
+        await second.timeout(const Duration(seconds: 5));
+        expect(harness.stateFor(24)?.status, DownloadStatus.idle);
+
+        controller.add(Uint8List.fromList([5, 6, 7, 8]));
+        await controller.close();
+        await first.timeout(const Duration(seconds: 5));
+        expect(harness.stateFor(23)?.status, DownloadStatus.completed);
+        expect(
+          harness.adapter.requests.map((r) => r.uri.path),
+          ['/api/episodes/23/download'],
+        );
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('请求阶段取消：等待中的请求被取消令牌终止并回 idle', () async {
+      final release = Completer<void>();
+      final harness = await _setUp(
+        handler: (options) async {
+          await release.future;
+          return _fullBody([1, 2, 3]);
+        },
+      );
+      try {
+        final enqueued = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.adapter.requests.length == 1,
+          reason: '请求已发出',
+        );
+        await harness.downloader
+            .cancel(_serverUrl, 23)
+            .timeout(const Duration(seconds: 5));
+        await enqueued.timeout(const Duration(seconds: 5));
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+        release.complete();
+        await pumpEventQueue();
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        expect(await File('$dir/9_23.mp4').exists(), isFalse);
+        expect(harness.downloader.completedRecords, isEmpty);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('流中取消保留 .part，同一会话再次入队按 Range 续传', () async {
+      final controller = StreamController<Uint8List>();
+      var calls = 0;
+      final harness = await _setUp(
+        handler: (options) {
+          calls++;
+          if (calls == 1) {
+            return _controlledBody(controller, status: 200, total: 10);
+          }
+          return _bytesBody(
+            [5, 6, 7, 8, 9, 10],
+            status: 206,
+            headers: {
+              'content-range': ['bytes 4-9/10'],
+              'content-type': ['application/octet-stream'],
+            },
+          );
+        },
+      );
+      try {
+        final first = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.adapter.requests.length == 1,
+          reason: '首个请求',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await harness.downloader
+            .cancel(_serverUrl, 23)
+            .timeout(const Duration(seconds: 5));
+        await first.timeout(const Duration(seconds: 5));
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+        expect(await File('$dir/9_23.mp4.part').readAsBytes(), [1, 2, 3, 4]);
+        expect(await File('$dir/9_23.mp4').exists(), isFalse);
+
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.adapter.requests, hasLength(2));
+        expect(harness.adapter.requests[1].headers['Range'], 'bytes=4-');
+        expect(
+          harness.adapter.requests[1].headers['Authorization'],
+          'Bearer jwt-token',
+        );
+        expect(
+          await File('$dir/9_23.mp4').readAsBytes(),
+          [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        );
+        expect(harness.stateFor(23)?.status, DownloadStatus.completed);
+        await controller.close();
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('cancelForeign 立即清除旧会话排队/活动任务与 .part，保留已完成文件，新会话从头下载',
+        () async {
+      final controller = StreamController<Uint8List>();
+      var calls = 0;
+      final harness = await _setUp(
+        handler: (options) {
+          calls++;
+          if (calls == 1) return _fullBody([3, 3, 3]);
+          if (calls == 2) {
+            return _controlledBody(controller, status: 200, total: 10);
+          }
+          return _fullBody([9, 9, 9]);
+        },
+      );
+      try {
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(id: 30, epNumber: 5, filePath: '9_30.mp4'),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.stateFor(30)?.status, DownloadStatus.completed);
+
+        final active = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final queued = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(id: 24, epNumber: 2),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.adapter.requests.length == 2,
+          reason: '活动任务请求',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        harness.switchTo(_authOtherUser);
+        harness.downloader.cancelForeign(_authOtherUser.stamp);
+        // 同步立即标记：不等资源释放。
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+        expect(harness.stateFor(24)?.status, DownloadStatus.idle);
+        expect(
+          harness.downloader.entry(const DownloadKey(_serverUrl, 23)),
+          isNull,
+        );
+        expect(
+          harness.downloader.entry(const DownloadKey(_serverUrl, 24)),
+          isNull,
+        );
+        await active.timeout(const Duration(seconds: 5));
+        await queued.timeout(const Duration(seconds: 5));
+
+        // 新会话同键入队：等旧 .part 清理结束后从头下载，只带新票据。
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.adapter.requests, hasLength(3));
+        final fresh = harness.adapter.requests[2];
+        expect(fresh.uri.path, '/api/episodes/23/download');
+        expect(fresh.headers['Range'], isNull);
+        expect(fresh.headers['Authorization'], 'Bearer jwt-b');
+        expect(await File('$dir/9_23.mp4').readAsBytes(), [9, 9, 9]);
+        // 排队任务从未发出请求；共享的已完成文件保留。
+        expect(
+          harness.adapter.requests.where(
+            (r) => r.uri.path == '/api/episodes/24/download',
+          ),
+          isEmpty,
+        );
+        expect(await File('$dir/9_30.mp4').exists(), isTrue);
+        expect(harness.downloader.localFilePath(_serverUrl, 30), isNotNull);
+        await controller.close();
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('cancelForeign 清除旧会话失败描述；同会话的描述保留', () async {
+      final harness = await _setUp(
+        handler: (options) => ResponseBody.fromString('gone', 404),
+      );
+      try {
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        const key = DownloadKey(_serverUrl, 23);
+        expect(
+          harness.downloader.entry(key)?.task.status,
+          DownloadStatus.failed,
+        );
+        harness.downloader.cancelForeign(_authedState.stamp);
+        expect(harness.downloader.entry(key)?.task.status, DownloadStatus.failed);
+        harness.downloader.cancelForeign(null);
+        expect(harness.downloader.entry(key), isNull);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('尝试前核对当前客户端：客户端票据已不是原会话时不发请求', () async {
+      final harness = await _setUp(
+        handler: (options) => _fullBody([1, 2, 3]),
+      );
+      try {
+        harness.apiClient.setToken('rotated-token');
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.adapter.requests, isEmpty);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('入队校验会话与 serverUrl 一致：异服入队不发请求', () async {
+      final harness = await _setUp(
+        handler: (options) => _fullBody([1, 2, 3]),
+      );
+      try {
+        await harness.downloader.enqueue(
+          serverUrl: 'http://10.0.0.2:8080',
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.adapter.requests, isEmpty);
+        final state = harness.stateFor(23);
+        expect(state?.status, DownloadStatus.failed);
+        expect(state?.errorMessage, '请先登录');
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('401 仅当前会话触发失效；只向原 download URL 发送原票据', () async {
+      final harness = await _setUp(
+        handler: (options) => ResponseBody.fromString('denied', 401),
+      );
+      try {
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final request = harness.adapter.requests.single;
+        expect(request.uri.toString(), buildDownloadUrl(_serverUrl, 23));
+        expect(request.headers['Authorization'], 'Bearer jwt-token');
+        expect(harness.stateFor(23)?.errorMessage, '登录状态已失效');
+        expect(harness.auth.unauthorizedCalls, 1);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('业务 2001 同样只由当前会话触发失效', () async {
+      final harness = await _setUp(
+        handler: (options) => _jsonEnvelope(2001, '未登录'),
+      );
+      try {
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.stateFor(23)?.errorMessage, '登录状态已失效');
+        expect(harness.auth.unauthorizedCalls, 1);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('迟到的 401：请求期间会话已切换，不触发新会话失效', () async {
+      late _Harness harness;
+      harness = await _setUp(
+        handler: (options) {
+          harness.switchTo(_authOtherUser);
+          return ResponseBody.fromString('denied', 401);
+        },
+      );
+      try {
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(
+          harness.adapter.requests.single.headers['Authorization'],
+          'Bearer jwt-token',
+        );
+        expect(harness.auth.unauthorizedCalls, 0);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('416 重试仍属同一作业：同一取消令牌、原票据、从头下载', () async {
+      var calls = 0;
+      final harness = await _setUp(
+        handler: (options) {
+          calls++;
+          if (calls == 1) return ResponseBody.fromString('', 416);
+          return _fullBody([1, 2, 3]);
+        },
+      );
+      try {
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        await Directory(dir).create(recursive: true);
+        await File('$dir/9_23.mp4.part').writeAsBytes([1, 2, 3, 4, 5]);
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final requests = harness.adapter.requests;
+        expect(requests, hasLength(2));
+        expect(requests[0].headers['Range'], 'bytes=5-');
+        expect(requests[1].headers['Range'], isNull);
+        expect(
+          identical(requests[0].cancelToken, requests[1].cancelToken),
+          isTrue,
+        );
+        expect(
+          requests.map((r) => r.headers['Authorization']),
+          everyElement('Bearer jwt-token'),
+        );
+        expect(await File('$dir/9_23.mp4').readAsBytes(), [1, 2, 3]);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('取消与删除交错：delete 等活动作业释放后清 .part 与索引', () async {
+      final controller = StreamController<Uint8List>();
+      final harness = await _setUp(
+        handler: (options) =>
+            _controlledBody(controller, status: 200, total: 10),
+      );
+      try {
+        final enqueued = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.adapter.requests.length == 1,
+          reason: '请求已发出',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        final cancelled = harness.downloader.cancel(_serverUrl, 23);
+        final deleted = harness.downloader.delete(_serverUrl, 23);
+        await Future.wait([
+          cancelled,
+          deleted,
+          enqueued,
+        ]).timeout(const Duration(seconds: 5));
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        expect(await File('$dir/9_23.mp4.part').exists(), isFalse);
+        expect(await File('$dir/9_23.mp4').exists(), isFalse);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+        expect(
+          harness.downloader.entry(const DownloadKey(_serverUrl, 23)),
+          isNull,
+        );
+        await controller.close();
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('删除失败不谎报成功：索引写入失败抛出可重试错误，重试后成功', () async {
+      final harness = await _setUp(
+        handler: (options) => _fullBody([1, 2, 3]),
+      );
+      try {
+        final root = harness.tempDir.path;
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final index = File('$root/downloads/index.json');
+        await index.delete();
+        await Directory('$root/downloads/index.json/blocker')
+            .create(recursive: true);
+
+        await expectLater(
+          harness.downloader.delete(_serverUrl, 23),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(harness.downloader.localFilePath(_serverUrl, 23), isNull);
+
+        await Directory('$root/downloads/index.json').delete(recursive: true);
+        await harness.downloader.delete(_serverUrl, 23);
+        expect(harness.stateFor(23)?.status, DownloadStatus.idle);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('应用退出：dispose 结束活动与排队作业，之后不再回调且保留 .part', () async {
+      final controller = StreamController<Uint8List>();
+      final harness = await _setUp(
+        handler: (options) =>
+            _controlledBody(controller, status: 200, total: 10),
+      );
+      try {
+        final active = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final queued = harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(id: 24, epNumber: 2),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.adapter.requests.length == 1,
+          reason: '请求已发出',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        final before = harness.states.length;
+        harness.downloader.dispose();
+        await Future.wait([active, queued]).timeout(const Duration(seconds: 5));
+        await pumpEventQueue();
+        expect(harness.states.length, before);
+        expect(harness.adapter.requests, hasLength(1));
+        final dir = _expectedDir(harness.tempDir.path, _serverUrl);
+        expect(await File('$dir/9_23.mp4.part').readAsBytes(), [1, 2, 3, 4]);
+        expect(await File('$dir/9_23.mp4').exists(), isFalse);
+        // dispose 后入队不再建作业。
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(id: 25, epNumber: 3),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.adapter.requests, hasLength(1));
+        await controller.close();
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('entry：已完成从索引还原，失败记录保留原剧集描述', () async {
+      final harness = await _setUp(
+        handler: (options) => ResponseBody.fromString('gone', 404),
+      );
+      try {
+        final root = harness.tempDir.path;
+        await _seedRecords(root, [
+          _record(_serverUrl, animeId: 9, episodeId: 22, epNumber: 1),
+        ]);
+        await harness.downloader.restoreIndex();
+        final completed = harness.downloader.entry(
+          const DownloadKey(_serverUrl, 22),
+        );
+        expect(completed?.task.status, DownloadStatus.completed);
+        expect(completed?.record?.fileName, '9_22.mp4');
+        expect(completed?.episode.title, '');
+        expect(completed?.episode.duration, 0);
+        expect(completed?.episode.filePath, '9_22.mp4');
+        expect(completed?.episode.epNumber, 1);
+
+        await harness.downloader.enqueue(
+          serverUrl: _serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final failed = harness.downloader.entry(
+          const DownloadKey(_serverUrl, 23),
+        );
+        expect(failed?.task.status, DownloadStatus.failed);
+        expect(failed?.episode.title, 'test');
+        expect(failed?.animeTitle, _animeTitle);
+        expect(failed?.record, isNull);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('恢复根目录不可用时 restoreIndex 抛 StateError', () async {
+      final harness = await _setUp(
+        root: (_) async => throw const FileSystemException('no root'),
+        handler: (options) => _fullBody([1]),
+      );
+      try {
+        await expectLater(
+          harness.downloader.restoreIndex(),
+          throwsA(isA<StateError>()),
+        );
+      } finally {
+        await harness.dispose();
+      }
+    });
+  });
+
+  group('FWD DownloadNotifier 恢复屏障、会话切换与目录', () {
+    test('恢复前入队只登记等待项，ready 后按原序交给引擎；已完成键结束等待', () async {
+      final gate = Completer<void>();
+      late String serverUrl;
+      final harness = await _setUpProvider(
+        root: (path) async {
+          await gate.future;
+          return path;
+        },
+        seed: (root, url) async {
+          serverUrl = url;
+          await _seedRecords(root, [
+            _record(url, animeId: 9, episodeId: 26, epNumber: 4),
+          ]);
+        },
+      );
+      try {
+        final notifier = harness.notifier;
+        final f23 = notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 23, epNumber: 1),
+          animeTitle: _animeTitle,
+        );
+        final f24 = notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 24, epNumber: 2),
+          animeTitle: _animeTitle,
+        );
+        final f25 = notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 25, epNumber: 3),
+          animeTitle: _animeTitle,
+        );
+        final f26 = notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 26, epNumber: 4),
+          animeTitle: _animeTitle,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          harness.state[DownloadKey(serverUrl, 23)]?.status,
+          DownloadStatus.queued,
+        );
+        expect(
+          notifier.entriesFor(serverUrl).map((e) => e.episode.id),
+          [23, 24, 25, 26],
+        );
+        expect(notifier.entriesFor(serverUrl).first.animeTitle, _animeTitle);
+        // 恢复完成前不启动任何新文件写入。
+        expect(harness.server.requests, isEmpty);
+        final dir = _expectedDir(harness.tempDir.path, serverUrl);
+        expect(
+          Directory(dir).listSync().map((e) => e.path.split('/').last),
+          ['9_26.mp4'],
+        );
+
+        await notifier.cancel(serverUrl, 25);
+        await f25.timeout(const Duration(seconds: 5));
+        expect(
+          harness.state[DownloadKey(serverUrl, 25)]?.status,
+          DownloadStatus.idle,
+        );
+
+        gate.complete();
+        await notifier.ready;
+        await Future.wait([f23, f24, f26]).timeout(const Duration(seconds: 5));
+        expect(harness.server.requests.map((r) => r.episodeId), [23, 24]);
+        expect(
+          harness.server.requests.map((r) => r.authorization),
+          everyElement('Bearer jwt-token'),
+        );
+        for (final id in [23, 24, 26]) {
+          expect(
+            harness.state[DownloadKey(serverUrl, id)]?.status,
+            DownloadStatus.completed,
+          );
+        }
+        expect(
+          harness.state[DownloadKey(serverUrl, 25)]?.status,
+          DownloadStatus.idle,
+        );
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('恢复前切换会话：等待项移除并结束，ready 后不发请求', () async {
+      final gate = Completer<void>();
+      final harness = await _setUpProvider(
+        root: (path) async {
+          await gate.future;
+          return path;
+        },
+      );
+      try {
+        final serverUrl = harness.server.url;
+        final waiting = harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        harness.switchTo(_authAt(serverUrl, userId: 2, token: 'jwt-b'));
+        await waiting.timeout(const Duration(seconds: 5));
+        expect(
+          harness.state[DownloadKey(serverUrl, 23)]?.status,
+          DownloadStatus.idle,
+        );
+        expect(harness.notifier.entriesFor(serverUrl), isEmpty);
+        gate.complete();
+        await harness.notifier.ready;
+        await pumpEventQueue();
+        expect(harness.server.requests, isEmpty);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('队列换服：切到其他服务器立即清除活动与排队任务，排队项 0 请求', () async {
+      final hold = Completer<void>();
+      final harness = await _setUpProvider();
+      try {
+        final serverUrl = harness.server.url;
+        harness.server.onRequest = (request) async {
+          final response = request.response;
+          response.headers.contentType = ContentType.binary;
+          response.contentLength = 10;
+          response.add([1, 2, 3, 4]);
+          await response.flush();
+          await hold.future;
+          await response.close();
+        };
+        await harness.notifier.ready;
+        final active = harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        final queued = harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 24, epNumber: 2),
+          animeTitle: _animeTitle,
+        );
+        await _until(
+          () => harness.server.requests.length == 1,
+          reason: '活动任务请求',
+        );
+        harness.switchTo(_authAt('http://10.0.0.2:8080', userId: 1));
+        expect(
+          harness.state[DownloadKey(serverUrl, 23)]?.status,
+          DownloadStatus.idle,
+        );
+        expect(
+          harness.state[DownloadKey(serverUrl, 24)]?.status,
+          DownloadStatus.idle,
+        );
+        expect(harness.notifier.entriesFor(serverUrl), isEmpty);
+        await Future.wait([active, queued]).timeout(const Duration(seconds: 5));
+        hold.complete();
+        await pumpEventQueue();
+        expect(harness.server.requests.map((r) => r.episodeId), [23]);
+      } finally {
+        if (!hold.isCompleted) hold.complete();
+        await harness.dispose();
+      }
+    });
+
+    test('恢复失败：ready 为 StateError，等待项释放为可重试失败；重建 provider 后恢复',
+        () async {
+      var rootAvailable = false;
+      final harness = await _setUpProvider(
+        root: (path) async {
+          if (!rootAvailable) {
+            throw const FileSystemException('no root');
+          }
+          return path;
+        },
+      );
+      try {
+        final serverUrl = harness.server.url;
+        final waiting = harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        await expectLater(harness.notifier.ready, throwsA(isA<StateError>()));
+        await waiting.timeout(const Duration(seconds: 5));
+        final state = harness.state[DownloadKey(serverUrl, 23)];
+        expect(state?.status, DownloadStatus.failed);
+        expect(state?.errorMessage, contains('下载目录不可用'));
+        final entries = harness.notifier.entriesFor(serverUrl);
+        expect(entries.single.episode.id, 23);
+        expect(entries.single.task.status, DownloadStatus.failed);
+        expect(harness.server.requests, isEmpty);
+
+        rootAvailable = true;
+        harness.container.invalidate(downloadsRootProvider);
+        harness.container.invalidate(downloadProvider);
+        await harness.notifier.ready;
+        await harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        expect(
+          harness.state[DownloadKey(serverUrl, 23)]?.status,
+          DownloadStatus.completed,
+        );
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('只 watch 状态时恢复失败不产生未捕获异常', () async {
+      final harness = await _setUpProvider(
+        root: (_) async => throw const FileSystemException('no root'),
+      );
+      try {
+        expect(harness.state, isEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(harness.state, isEmpty);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('entriesFor 每键一行、排序与异服过滤；localEpisodes 仅命中文件；retry 仅限失败',
+        () async {
+      late String serverUrl;
+      const otherServer = 'http://10.0.0.2:8080';
+      final harness = await _setUpProvider(
+        seed: (root, url) async {
+          serverUrl = url;
+          await _seedRecords(root, [
+            _record(url, animeId: 9, episodeId: 23, epNumber: 2, fileSize: 5),
+            _record(url, animeId: 5, episodeId: 40, epNumber: 1, fileSize: 7),
+            _record(otherServer, animeId: 9, episodeId: 23, epNumber: 2),
+          ]);
+        },
+      );
+      try {
+        await harness.notifier.ready;
+        harness.server.onRequest = (request) async {
+          request.response.statusCode = 404;
+          await request.response.close();
+        };
+        await harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 22, epNumber: 1),
+          animeTitle: _animeTitle,
+        );
+        // 完成键重复入队不再请求。
+        await harness.notifier.enqueue(
+          serverUrl: serverUrl,
+          episode: _episode(id: 23, epNumber: 2),
+          animeTitle: _animeTitle,
+        );
+        expect(harness.server.requests, hasLength(1));
+
+        final entries = harness.notifier.entriesFor(serverUrl);
+        expect(entries.map((e) => e.episode.id), [40, 22, 23]);
+        expect(entries.map((e) => e.task.status), [
+          DownloadStatus.completed,
+          DownloadStatus.failed,
+          DownloadStatus.completed,
+        ]);
+        final completedBytes = entries
+            .where((e) => e.record != null)
+            .fold<int>(0, (sum, e) => sum + e.record!.fileSize);
+        expect(completedBytes, 12);
+        expect(() => entries.add(entries.first), throwsUnsupportedError);
+        expect(
+          harness.notifier.entriesFor(otherServer).map((e) => e.episode.id),
+          [23],
+        );
+
+        expect(
+          harness.notifier.localEpisodes(serverUrl, 9).map((e) => e.id),
+          [23],
+        );
+        final local = harness.notifier.localEpisodes(serverUrl, 9).single;
+        expect(local.title, '');
+        expect(local.duration, 0);
+        expect(local.filePath, '9_23.mp4');
+        final dir = _expectedDir(harness.tempDir.path, serverUrl);
+        await File('$dir/9_23.mp4').delete();
+        expect(harness.notifier.localEpisodes(serverUrl, 9), isEmpty);
+
+        // 重试已完成键无效果；失败键从当前身份新建任务。
+        await harness.notifier.retry(DownloadKey(serverUrl, 40));
+        expect(harness.server.requests, hasLength(1));
+        harness.server.onRequest = null;
+        await harness.notifier.retry(DownloadKey(serverUrl, 22));
+        expect(harness.server.requests, hasLength(2));
+        expect(
+          harness.state[DownloadKey(serverUrl, 22)]?.status,
+          DownloadStatus.completed,
+        );
+        expect(
+          harness.notifier
+              .entriesFor(serverUrl)
+              .where((e) => e.episode.id == 22)
+              .single
+              .record
+              ?.fileName,
+          '9_22.mp4',
+        );
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('恢复前 delete 等 ready 后复核并删除已完成文件与索引', () async {
+      final gate = Completer<void>();
+      late String serverUrl;
+      final harness = await _setUpProvider(
+        root: (path) async {
+          await gate.future;
+          return path;
+        },
+        seed: (root, url) async {
+          serverUrl = url;
+          await _seedRecords(root, [
+            _record(url, animeId: 9, episodeId: 23, epNumber: 1),
+          ]);
+        },
+      );
+      try {
+        var deleted = false;
+        final deleting = harness.notifier
+            .delete(serverUrl, 23)
+            .then((_) => deleted = true);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(deleted, isFalse);
+        gate.complete();
+        await deleting.timeout(const Duration(seconds: 5));
+        final root = harness.tempDir.path;
+        final dir = _expectedDir(root, serverUrl);
+        expect(await File('$dir/9_23.mp4').exists(), isFalse);
+        final index = File('$root/downloads/index.json');
+        expect(DownloadIndexCodec.decode(await index.readAsString()), isEmpty);
+        expect(
+          harness.state[DownloadKey(serverUrl, 23)]?.status,
+          DownloadStatus.idle,
+        );
+        expect(harness.notifier.localFilePath(serverUrl, 23), isNull);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('损坏索引经 provider 恢复：保留正式视频、清理 .part，ready 正常完成', () async {
+      late String serverUrl;
+      final harness = await _setUpProvider(
+        seed: (root, url) async {
+          serverUrl = url;
+          final dir = _expectedDir(root, url);
+          await Directory(dir).create(recursive: true);
+          await File('$dir/9_23.mp4').writeAsBytes([1, 2, 3]);
+          await File('$dir/9_24.mp4.part').writeAsBytes([1]);
+          await File('$root/downloads/index.json').writeAsString('{"vers');
+        },
+      );
+      try {
+        await harness.notifier.ready;
+        final dir = _expectedDir(harness.tempDir.path, serverUrl);
+        expect(await File('$dir/9_23.mp4').exists(), isTrue);
+        expect(await File('$dir/9_24.mp4.part').exists(), isFalse);
+        expect(harness.notifier.entriesFor(serverUrl), isEmpty);
+      } finally {
+        await harness.dispose();
+      }
+    });
+
+    test('应用退出：dispose 结束恢复前的等待项', () async {
+      final gate = Completer<void>();
+      final harness = await _setUpProvider(
+        root: (path) async {
+          await gate.future;
+          return path;
+        },
+      );
+      try {
+        final waiting = harness.notifier.enqueue(
+          serverUrl: harness.server.url,
+          episode: _episode(),
+          animeTitle: _animeTitle,
+        );
+        harness.container.dispose();
+        await waiting.timeout(const Duration(seconds: 5));
+        gate.complete();
+        await pumpEventQueue();
+        expect(harness.server.requests, isEmpty);
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+        await harness.server.close();
+        try {
+          await harness.tempDir.delete(recursive: true);
+        } catch (_) {
+          // 临时目录清理失败不影响断言。
+        }
       }
     });
   });
