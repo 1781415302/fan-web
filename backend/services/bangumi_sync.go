@@ -218,6 +218,7 @@ func (s *BangumiSync) drainRound(ctx context.Context) {
 		start:  roundStart,
 		users:  make(map[int64]*fwgUserState),
 		groups: make(map[fwgGroupKey]bool),
+		failed: make(map[fwgGroupKey]bool),
 	}
 	var cursor int64
 	for {
@@ -248,6 +249,8 @@ type fwgRound struct {
 	requests int
 	users    map[int64]*fwgUserState
 	groups   map[fwgGroupKey]bool // true = 本轮跳过该组
+	// failed 本轮已记录失败的分组：同组后续分页成功不得清除前页失败的退避。
+	failed map[fwgGroupKey]bool
 }
 
 type fwgUserState struct {
@@ -411,7 +414,7 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		// 番剧无 Bangumi 映射：按旧规则条件删除（映射仍为空才删，不调任何上游接口）。
 		if _, err := database.AckSyncTasks(key.userID, token, group.tasks); err != nil {
 			log.Printf("[BangumiSync] 清除无映射任务失败: %v", err)
-			s.recordGroupFailure(key, token, groupMax)
+			s.failGroup(round, key, token, groupMax)
 		}
 		return
 	}
@@ -422,7 +425,7 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 	// 节流等待后复核绑定、队列行与集映射，全部失效则不发请求。
 	if live, err := database.CurrentSyncTasks(key.userID, token, group.tasks); err != nil {
 		log.Printf("[BangumiSync] 复核同步任务失败: %v", err)
-		s.recordGroupFailure(key, token, groupMax)
+		s.failGroup(round, key, token, groupMax)
 		return
 	} else if len(live) == 0 {
 		s.stopIfBindingChanged(state, key.userID)
@@ -450,12 +453,12 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		// 确认无对应章节：条件删除（绑定、队列行与映射均未变才删）。
 		if _, err := database.AckSyncTasks(key.userID, token, unmatched); err != nil {
 			log.Printf("[BangumiSync] 清除无对应章节任务失败: %v", err)
-			s.recordGroupFailure(key, token, groupMax)
+			s.failGroup(round, key, token, groupMax)
 			return
 		}
 	}
 	if len(matched) == 0 {
-		s.clearGroupRetry(key)
+		s.clearGroupRetryUnlessFailed(round, key)
 		return
 	}
 
@@ -466,7 +469,7 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 	current, err := database.CurrentSyncTasks(key.userID, token, matched)
 	if err != nil {
 		log.Printf("[BangumiSync] 复核同步任务失败: %v", err)
-		s.recordGroupFailure(key, token, groupMax)
+		s.failGroup(round, key, token, groupMax)
 		return
 	}
 	if len(current) == 0 {
@@ -490,7 +493,7 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		live, err := database.CurrentSyncTasks(key.userID, token, chunk)
 		if err != nil {
 			log.Printf("[BangumiSync] 复核同步任务失败: %v", err)
-			s.recordGroupFailure(key, token, groupMax)
+			s.failGroup(round, key, token, groupMax)
 			return
 		}
 		if len(live) == 0 {
@@ -506,13 +509,26 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		}
 		if _, err := database.AckSyncTasks(key.userID, token, live); err != nil {
 			log.Printf("[BangumiSync] 确认同步任务失败: %v", err)
-			s.recordGroupFailure(key, token, groupMax)
+			s.failGroup(round, key, token, groupMax)
 			return
 		}
 	}
-	s.clearGroupRetry(key)
+	s.clearGroupRetryUnlessFailed(round, key)
 }
 
+// failGroup 记录分组失败退避，并标记本轮该组已失败。
+func (s *BangumiSync) failGroup(round *fwgRound, key fwgGroupKey, token string, maxTaskID int64) {
+	round.failed[key] = true
+	s.recordGroupFailure(key, token, maxTaskID)
+}
+
+// clearGroupRetryUnlessFailed 分组本轮无任何失败时才清除退避：后续分页成功不清前页失败。
+func (s *BangumiSync) clearGroupRetryUnlessFailed(round *fwgRound, key fwgGroupKey) {
+	if round.failed[key] {
+		return
+	}
+	s.clearGroupRetry(key)
+}
 
 // handleGroupError 组内请求错误：401/429 升级为用户级处理；读取失败不能算无映射，保留任务并退避该组。
 func (s *BangumiSync) handleGroupError(round *fwgRound, state *fwgUserState, key fwgGroupKey, err error, maxTaskID int64) {
@@ -521,7 +537,7 @@ func (s *BangumiSync) handleGroupError(round *fwgRound, state *fwgUserState, key
 		s.handleUserError(round, state, key.userID, err, maxTaskID)
 	default:
 		log.Printf("[BangumiSync] 出站同步失败 bangumi_id=%d: %v", key.bangumiID, err)
-		s.recordGroupFailure(key, state.token, maxTaskID)
+		s.failGroup(round, key, state.token, maxTaskID)
 	}
 }
 
