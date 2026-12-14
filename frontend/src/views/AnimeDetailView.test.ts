@@ -18,14 +18,18 @@ import {
 import { getAnimeProgress } from '../api/progress'
 import { useAuthStore } from '../stores/auth'
 
-const routeHolder = vi.hoisted(() => ({ route: null as { params: { id: string } } | null }))
+const routeHolder = vi.hoisted(() => ({
+  route: null as { params: { id: string } } | null,
+  router: null as { push: ReturnType<typeof vi.fn>; replace: ReturnType<typeof vi.fn> } | null,
+}))
 
 vi.mock('vue-router', async () => {
   const { reactive } = await import('vue')
   routeHolder.route = reactive({ params: { id: '1' } })
+  routeHolder.router = { push: vi.fn(), replace: vi.fn() }
   return {
     useRoute: () => routeHolder.route,
-    useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+    useRouter: () => routeHolder.router,
   }
 })
 
@@ -771,6 +775,178 @@ describe('R22B-P1_2 detail load requests are sequenced and bound to the route an
     await findButton(wrapper, '删除番剧')!.trigger('click')
     await flushPromises()
     expect(deleteAnime).toHaveBeenCalledWith(1)
+    wrapper.unmount()
+  })
+})
+
+describe('R22C-P2_2 late save/delete of the old anime do not pollute the new anime page', () => {
+  function animeOf(id: number) {
+    return {
+      id,
+      title: `Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 9500 + id,
+      cover: '',
+      summary: 'summary',
+      ep_count: 4,
+      file_path: `dir${id}`,
+      created_at: '',
+    }
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    routeHolder.route!.params.id = '1'
+    asMock(getAnime).mockImplementation(async (id: number) => animeOf(id))
+    asMock(listEpisodes).mockResolvedValue([ep3, ep4])
+    asMock(getAnimeProgress).mockResolvedValue([])
+    asMock(deleteAnime).mockResolvedValue(undefined)
+    asMock(updateAnime).mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function title(wrapper: ReturnType<typeof mount>) {
+    return wrapper.find('#detail-title').exists() ? wrapper.find('#detail-title').text() : ''
+  }
+
+  function editTitle(wrapper: ReturnType<typeof mount>) {
+    return (wrapper.find('#edit-title').element as HTMLInputElement).value
+  }
+
+  async function startSaveOfAThenSwitchToB(wrapper: ReturnType<typeof mount>) {
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('A edited')
+    await wrapper.find('form.edit-form').trigger('submit')
+    expect(updateAnime).toHaveBeenCalledWith(1, expect.objectContaining({ title: 'A edited' }))
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+  }
+
+  it('R22C-P2_2 reviewer scenario 1: a late successful save of A does not close or reload the edit form opened for B', async () => {
+    const pendingSave = deferred<void>()
+    asMock(updateAnime).mockReturnValue(pendingSave.promise)
+    const wrapper = mountDetail(true)
+    await startSaveOfAThenSwitchToB(wrapper)
+    // 切到 B 后旧表单已清理，B 从干净状态打开自己的编辑表单。
+    expect(wrapper.find('form.edit-form').exists()).toBe(false)
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    expect(editTitle(wrapper)).toBe('Anime 2')
+    expect(findButton(wrapper, '保存修改')).toBeDefined()
+    await wrapper.find('#edit-title').setValue('B typing')
+    const getAnimeCalls = asMock(getAnime).mock.calls.length
+
+    pendingSave.resolve()
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(editTitle(wrapper)).toBe('B typing')
+    expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls)
+    expect(title(wrapper)).toBe('Anime 2')
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('R22C-P2_2 a late failed save of A shows no error on B and keeps B form', async () => {
+    const pendingSave = deferred<void>()
+    asMock(updateAnime).mockReturnValue(pendingSave.promise)
+    const wrapper = mountDetail(true)
+    await startSaveOfAThenSwitchToB(wrapper)
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('B typing')
+    pendingSave.reject(new ApiError(9999, '番剧 1 保存失败'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('番剧 1 保存失败')
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(editTitle(wrapper)).toBe('B typing')
+    wrapper.unmount()
+  })
+
+  it('R22C-P2_2 a late save of A does not close a fresh form after switching A→B→A', async () => {
+    const pendingSave = deferred<void>()
+    asMock(updateAnime).mockReturnValue(pendingSave.promise)
+    const wrapper = mountDetail(true)
+    await startSaveOfAThenSwitchToB(wrapper)
+    routeHolder.route!.params.id = '1'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 1')
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('A again')
+    const getAnimeCalls = asMock(getAnime).mock.calls.length
+    pendingSave.resolve()
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(editTitle(wrapper)).toBe('A again')
+    expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls)
+    wrapper.unmount()
+  })
+
+  it('R22C-P2_2 reviewer scenario 2: a late successful delete of A does not navigate away from B', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const pendingDelete = deferred<void>()
+    asMock(deleteAnime).mockReturnValue(pendingDelete.promise)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '删除番剧')!.trigger('click')
+    expect(deleteAnime).toHaveBeenCalledWith(1)
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    pendingDelete.resolve()
+    await flushPromises()
+    expect(routeHolder.router!.replace).not.toHaveBeenCalled()
+    expect(routeHolder.router!.push).not.toHaveBeenCalled()
+    expect(title(wrapper)).toBe('Anime 2')
+    expect(deleteAnime).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('R22C-P2_2 a late failed delete of A shows no error on B', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const pendingDelete = deferred<void>()
+    asMock(deleteAnime).mockReturnValue(pendingDelete.promise)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '删除番剧')!.trigger('click')
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    pendingDelete.reject(new ApiError(9999, '番剧 1 删除失败'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('番剧 1 删除失败')
+    expect(routeHolder.router!.replace).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('R22C-P2_2 guard: same-anime save closes the form and reloads, same-anime delete navigates to the list', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('A edited')
+    const getAnimeCalls = asMock(getAnime).mock.calls.length
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenCalledWith(1, expect.objectContaining({ title: 'A edited' }))
+    expect(wrapper.find('form.edit-form').exists()).toBe(false)
+    expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls + 1)
+    expect(findButton(wrapper, '编辑信息')).toBeDefined()
+
+    asMock(updateAnime).mockRejectedValueOnce(new ApiError(9999, '同番剧保存失败'))
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('同番剧保存失败')
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(findButton(wrapper, '保存修改')).toBeDefined()
+
+    await findButton(wrapper, '删除番剧')!.trigger('click')
+    await flushPromises()
+    expect(deleteAnime).toHaveBeenCalledWith(1)
+    expect(routeHolder.router!.replace).toHaveBeenCalledWith({ name: 'anime-list' })
     wrapper.unmount()
   })
 })

@@ -56,6 +56,9 @@ let previewSessionToken: string | null = null
 let loadSeq = 0
 // 编辑表单所属的番剧 ID（openEdit 时绑定），切换番剧后不得把旧表单提交到新番剧。
 let editAnimeId: number | null = null
+// 路由番剧切换序号：保存/删除发起时捕获番剧 ID 与该序号，响应回来时二者都未变才算仍属于当前页面；
+// 切走（含 A→B→A）后旧请求照常完成，但不得关闭新表单、刷新页面、提示错误或跳转。
+let routeSeq = 0
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
 // 提交前归一化为 0（后端 ep_count 为 int，无法绑定空字符串）。
 const editForm = reactive<{
@@ -68,6 +71,20 @@ const editForm = reactive<{
 
 function isLoadCurrent(seq: number, id: number) {
   return seq === loadSeq && id === animeId.value
+}
+
+function isOpOwned(seq: number, id: number) {
+  return seq === routeSeq && id === animeId.value
+}
+
+function resetEditForm() {
+  showEdit.value = false
+  editAnimeId = null
+  editForm.title = ''
+  editForm.title_cn = ''
+  editForm.summary = ''
+  editForm.ep_count = 0
+  editForm.file_path = ''
 }
 
 // 页面展示的番剧必须就是路由番剧，基于展示数据调用接口的操作才可执行。
@@ -96,6 +113,8 @@ async function load() {
       getAnimeProgress(id),
     ])
     if (!isLoadCurrent(seq, id)) return
+    // 展示的番剧换了：旧番剧的编辑表单作废，新番剧从干净状态开始编辑。
+    if (anime.value?.id !== currentAnime.id) resetEditForm()
     anime.value = currentAnime
     episodes.value = currentEpisodes
     progressByEpisode.value = new Map(currentProgress.map((progress) => [progress.episode_id, progress]))
@@ -131,21 +150,25 @@ async function saveEdit() {
     showEdit.value = false
     return
   }
+  const id = animeId.value
+  const seq = routeSeq
   saving.value = true
   error.value = ''
   // ep_count 允许为 '' 或小数输入，提交前统一归一化为非负整数（后端字段为 int）。
   const epCount = Math.max(0, Math.floor(Number(editForm.ep_count) || 0))
   try {
-    await updateAnime(animeId.value, {
+    await updateAnime(id, {
       ...editForm,
       ep_count: epCount,
     })
+    if (!isOpOwned(seq, id)) return
     showEdit.value = false
     await load()
   } catch (e: unknown) {
+    if (!isOpOwned(seq, id)) return
     error.value = e instanceof ApiError ? e.message : '保存失败'
   } finally {
-    saving.value = false
+    if (isOpOwned(seq, id)) saving.value = false
   }
 }
 
@@ -203,10 +226,14 @@ async function handleRebind() {
 async function handleDelete() {
   if (!ensureDisplayedAnimeIsRoute()) return
   if (!window.confirm('确定删除这部番剧吗？关联的集数也会一并删除。')) return
+  const id = animeId.value
+  const seq = routeSeq
   try {
-    await deleteAnime(animeId.value)
+    await deleteAnime(id)
+    if (!isOpOwned(seq, id)) return
     await router.replace({ name: 'anime-list' })
   } catch (e: unknown) {
+    if (!isOpOwned(seq, id)) return
     error.value = e instanceof ApiError ? e.message : '删除失败'
   }
 }
@@ -378,6 +405,9 @@ async function refreshProgress() {
 watch(
   animeId,
   () => {
+    routeSeq += 1
+    // 旧番剧的保存仍在途时其 finally 不再复位 saving，切换时直接复位，新页面的保存按钮可用。
+    saving.value = false
     invalidateMissingPreview()
     void load()
   },
