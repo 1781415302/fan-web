@@ -62,6 +62,8 @@ let routeSeq = 0
 // 编辑会话序号：打开、取消、重置编辑表单都会递增。保存只在发起时的编辑会话仍是当前会话时才关闭表单、
 // 复位保存中状态；同一番剧取消后重新打开的新表单不受旧保存请求影响。
 let editSession = 0
+// 组件已卸载（如进入同一番剧的播放页）：所有在途操作作废，不得再跳转、刷新或发起后续请求。
+let unmounted = false
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
 // 提交前归一化为 0（后端 ep_count 为 int，无法绑定空字符串）。
 const editForm = reactive<{
@@ -73,11 +75,11 @@ const editForm = reactive<{
 }>({ title: '', title_cn: '', summary: '', ep_count: 0, file_path: '' })
 
 function isLoadCurrent(seq: number, id: number) {
-  return seq === loadSeq && id === animeId.value
+  return !unmounted && seq === loadSeq && id === animeId.value
 }
 
 function isOpOwned(seq: number, id: number) {
-  return seq === routeSeq && id === animeId.value
+  return !unmounted && seq === routeSeq && id === animeId.value
 }
 
 function closeEdit() {
@@ -200,8 +202,8 @@ async function handleScan() {
   scanMessage.value = ''
   try {
     const result = await scanAnime(id)
-    // 扫描期间已切到别的番剧：旧番剧的剧集不得写回当前页面。
-    if (id !== animeId.value) return
+    // 扫描期间已切到别的番剧或页面已卸载：旧番剧的剧集不得写回，也不再刷新进度。
+    if (unmounted || id !== animeId.value) return
     episodes.value = result.episodes
     await refreshProgress()
     if (id !== animeId.value) return
@@ -435,7 +437,15 @@ watch(
 watch([() => authStore.token, () => authStore.user?.id], () => invalidateMissingPreview())
 // 跨标签页会话变化只体现在 localStorage，经 storage 事件感知。
 onMounted(() => window.addEventListener('storage', handleStorage))
-onBeforeUnmount(() => window.removeEventListener('storage', handleStorage))
+onBeforeUnmount(() => {
+  window.removeEventListener('storage', handleStorage)
+  // 卸载时统一作废在途的加载、保存、删除与清理操作（含同一番剧 ID 下离开详情页的情况）。
+  unmounted = true
+  routeSeq += 1
+  loadSeq += 1
+  editSession += 1
+  invalidateMissingPreview()
+})
 </script>
 
 <template>
