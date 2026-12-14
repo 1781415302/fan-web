@@ -250,6 +250,7 @@ void main() {
   _r22bTests();
   _r22cTests();
   _r22dTests();
+  _r22eTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -4240,5 +4241,164 @@ void _r22dTests() {
         await harness.unmount();
       });
     }
+  });
+}
+
+/// R22E-P1_1 远端查询结果：失败 / 返回指定秒数。
+void _r22eRelease(
+  _ScriptedProgressApi progress,
+  Completer<void> gate,
+  int? position,
+) {
+  progress.progressError = position == null ? StateError('offline') : null;
+  if (position != null) {
+    progress.remotePositions[100] = position;
+  }
+  gate.complete();
+}
+
+/// R22E-P1_1 双请求均超时：首播 200 起播到 203 退出（暂存 203），立即重开同集，
+/// 第二次查询同样超时从 200 起播。返回两个 gate 与第二次会话 notifier。
+Future<
+  (
+    _RouteHarness,
+    _ScriptedProgressApi,
+    Completer<void>,
+    Completer<void>,
+    PlayerNotifier,
+  )
+>
+_r22eDualTimeout(WidgetTester tester) async {
+  final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+  final (notifier, secondGate) = await _r22cReopen(tester, harness, progress);
+  return (harness, progress, firstGate, secondGate, notifier);
+}
+
+Future<void> _r22ePause(
+  WidgetTester tester,
+  _RouteHarness harness,
+  PlayerNotifier notifier,
+  int seconds,
+) async {
+  harness.natives.players.last.setPosition(Duration(seconds: seconds));
+  await _settleIo(tester, 2);
+  await notifier.pause();
+  await _settleIo(tester, 20);
+}
+
+void _r22eTests() {
+  group('R22E-P1_1 双请求均超时的暂存裁决', () {
+    // (旧请求先返回?, 旧结果, 新结果) → (最终缓存, 期望上报序列)
+    final cases =
+        <({bool oldFirst, int? old, int? fresh, int cache, List<int> reports})>[
+          // 审阅三行：旧请求迟到 720 已写缓存，随后第二次播放 208 暂停，第二次查询结束。
+          (oldFirst: true, old: 720, fresh: null, cache: 720, reports: []),
+          (oldFirst: true, old: 720, fresh: 200, cache: 720, reports: []),
+          (oldFirst: true, old: 720, fresh: 720, cache: 720, reports: []),
+          // 旧请求失败先返回：旧补写 203 上报；新会话 208 领先 203 照常补写，新 720 则胜出并重新上报。
+          (
+            oldFirst: true,
+            old: null,
+            fresh: null,
+            cache: 208,
+            reports: [203, 208],
+          ),
+          (
+            oldFirst: true,
+            old: null,
+            fresh: 200,
+            cache: 208,
+            reports: [203, 208],
+          ),
+          (
+            oldFirst: true,
+            old: null,
+            fresh: 720,
+            cache: 720,
+            reports: [203, 720],
+          ),
+          // 新请求先结束：失败或 200 时新会话 208 补写（本地新写胜出，旧 720 迟到被拒）；
+          // 新 720 时远端胜出；旧失败的 203 暂存始终不再补写。
+          (oldFirst: false, old: 720, fresh: null, cache: 208, reports: [208]),
+          (oldFirst: false, old: 720, fresh: 200, cache: 208, reports: [208]),
+          (oldFirst: false, old: 720, fresh: 720, cache: 720, reports: []),
+          (oldFirst: false, old: null, fresh: null, cache: 208, reports: [208]),
+          (oldFirst: false, old: null, fresh: 200, cache: 208, reports: [208]),
+          (oldFirst: false, old: null, fresh: 720, cache: 720, reports: []),
+        ];
+    for (final c in cases) {
+      final order = c.oldFirst ? '旧请求先迟到' : '新请求先结束';
+      testWidgets(
+        'R22E-P1_1 $order、旧${c.old ?? '失败'}、新${c.fresh ?? '失败'}：缓存 ${c.cache}，上报 ${c.reports}',
+        (tester) async {
+          final (harness, progress, firstGate, secondGate, notifier) =
+              await _r22eDualTimeout(tester);
+          if (c.oldFirst) {
+            _r22eRelease(progress, firstGate, c.old);
+            await _settleIo(tester, 30);
+            await _r22ePause(tester, harness, notifier, 208);
+            _r22eRelease(progress, secondGate, c.fresh);
+            await _settleIo(tester, 30);
+          } else {
+            await _r22ePause(tester, harness, notifier, 208);
+            _r22eRelease(progress, secondGate, c.fresh);
+            await _settleIo(tester, 30);
+            _r22eRelease(progress, firstGate, c.old);
+            await _settleIo(tester, 30);
+          }
+          expect(_outboxRecords(harness.natives), isEmpty);
+          expect(_resumeRecords(harness.natives).single['position'], c.cache);
+          expect(_r22cReportedPositions(progress).toList(), c.reports);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+    }
+
+    for (final fresh in [null, 200]) {
+      testWidgets(
+        'R22E-P1_1 旧请求先迟到 720、新${fresh ?? '失败'}后继续播到 212 暂停：仍受领先断点保护，不写低于 720 的位置',
+        (tester) async {
+          final (harness, progress, firstGate, secondGate, notifier) =
+              await _r22eDualTimeout(tester);
+          _r22eRelease(progress, firstGate, 720);
+          await _settleIo(tester, 30);
+          await _r22ePause(tester, harness, notifier, 208);
+          _r22eRelease(progress, secondGate, fresh);
+          await _settleIo(tester, 30);
+          await _r22ePause(tester, harness, notifier, 212);
+          expect(_r22cReportedPositions(progress).toList(), isEmpty);
+          expect(_resumeRecords(harness.natives).single['position'], 720);
+          // 主动回拖成功解除保护：回看位置正常保存上报。
+          await notifier.seek(const Duration(seconds: 100));
+          await _settleIo(tester, 2);
+          await _r22ePause(tester, harness, notifier, 100);
+          expect(_r22cReportedPositions(progress).toList(), [100]);
+          expect(_resumeRecords(harness.natives).single['position'], 100);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+    }
+
+    testWidgets('R22E-P1_1 旧请求先迟到 720 后在第二次播放主动回拖到 50：保存 50，新请求失败不改变', (
+      tester,
+    ) async {
+      final (harness, progress, firstGate, secondGate, notifier) =
+          await _r22eDualTimeout(tester);
+      _r22eRelease(progress, firstGate, 720);
+      await _settleIo(tester, 30);
+      await notifier.seek(const Duration(seconds: 50));
+      await _settleIo(tester, 2);
+      await _r22ePause(tester, harness, notifier, 50);
+      expect(_r22cReportedPositions(progress).toList(), [50]);
+      _r22eRelease(progress, secondGate, null);
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress).toList(), [50]);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 50);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
   });
 }

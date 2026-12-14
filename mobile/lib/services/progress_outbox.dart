@@ -130,17 +130,52 @@ class ProgressOutbox {
 
   /// 条件补写：在同一存储链操作内先核对同身份同集自 [order] 之后是否已有更新的 persist
   /// 落盘；有则放弃（返回 false，不落盘、调用方不得补报），否则按 [persist] 写入。
+  ///
+  /// [sinceRevision]（暂存所属会话的快照版本）：同一操作内重读当前有效断点（pending 优先，
+  /// 否则确认缓存）；快照后该集已有变动且有效断点领先暂存位置（如其他会话迟到的远端断点
+  /// 已写缓存）时同样放弃。
   Future<bool> persistIfNoNewer(
     SessionStamp owner,
     PendingProgress record,
-    int order,
-  ) => _persistOrdered(owner, record, order, onlyIfNoNewer: true);
+    int order, {
+    int? sinceRevision,
+  }) => _persistOrdered(
+    owner,
+    record,
+    order,
+    onlyIfNoNewer: true,
+    sinceRevision: sinceRevision,
+  );
+
+  /// 快照后该集若已有变动，返回当前有效断点（pending 优先，否则确认缓存）；未变动、无记录、
+  /// 存储不可读或会话失效返回 null。供超时迟到结果裁决后登记领先断点保护。
+  Future<int?> effectiveSince(SessionStamp owner, int episodeId, int revision) {
+    if (episodeId <= 0 || !_owns(owner)) {
+      return Future<int?>.value();
+    }
+    return _enqueueStorage(() async {
+      if (!_owns(owner)) {
+        return null;
+      }
+      final key = _keyOf(owner, episodeId);
+      if ((_revisions[key] ?? 0) == revision) {
+        return null;
+      }
+      try {
+        return _readStore(_storageKey)[key]?.position ??
+            _readStore(_resumeKey)[key]?.position;
+      } on StateError {
+        return null;
+      }
+    });
+  }
 
   Future<bool> _persistOrdered(
     SessionStamp owner,
     PendingProgress record,
     int order, {
     required bool onlyIfNoNewer,
+    int? sinceRevision,
   }) {
     if (!_belongsTo(owner, record) || record.position < 0 || !_owns(owner)) {
       return Future<bool>.value(false);
@@ -159,6 +194,13 @@ class ProgressOutbox {
       final pending = _readStore(_storageKey);
       final existing = pending[key];
       final confirmed = _readResumeOrNull()?[key];
+      if (sinceRevision != null && (_revisions[key] ?? 0) != sinceRevision) {
+        final effective = existing?.position ?? confirmed?.position;
+        if (effective != null && effective > record.position) {
+          // 快照后其他来源写入的领先断点：暂存不得回退它。
+          return false;
+        }
+      }
       final position = record.position > 0
           ? record.position
           : _firstPositive([existing?.position, confirmed?.position]);

@@ -595,8 +595,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
             requestOrder,
             tolerateOlder,
           ),
-          // 请求最终失败：没有远端断点可保护，补写在途期间暂存的进度。
-          onError: (Object _, StackTrace _) => _settleHeldProgress(null),
+          // 请求最终失败：没有远端断点，按存储链内重读的有效断点裁决暂存；
+          // 其他会话已写入的领先断点仍登记保护（R22E-P1_1）。
+          onError: (Object _, StackTrace _) {
+            _settleHeldProgress(null, revision);
+            unawaited(_protectEffectiveSince(outbox, stamp, revision, seekSeq));
+          },
         ),
       );
       return null;
@@ -684,7 +688,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
       requestOrder,
       tolerateOlder,
     );
-    _settleHeldProgress(remote.position);
+    _settleHeldProgress(remote.position, revision);
+    // 远端被拒时不以其位置为准：另按存储链内重读的有效断点登记保护（R22E-P1_1）。
+    unawaited(_protectEffectiveSince(outbox, stamp, revision, seekSeq));
     if (!_mayApplyAsyncResult()) {
       return;
     }
@@ -696,9 +702,10 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
   }
 
-  /// 结束在途协调：暂存位置领先远端（或远端无结果）时补写暂存，否则丢弃。
+  /// 结束在途协调：暂存位置领先远端（或远端无结果）时补写暂存，否则丢弃。补写在存储链内
+  /// 以本会话快照版本 [revision] 重读有效断点：快照后已被其他来源推进到领先暂存时放弃。
   /// 不读 state/ref，会话已释放后仍可执行。
-  void _settleHeldProgress(int? remotePosition) {
+  void _settleHeldProgress(int? remotePosition, int revision) {
     _remoteResumeInFlight = false;
     final held = _heldProgress;
     _heldProgress = null;
@@ -710,6 +717,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       held.stamp,
       held.record,
       held.order,
+      sinceRevision: revision,
     );
     unawaited(
       persisted.then<void>((ok) {
@@ -720,6 +728,35 @@ class PlayerNotifier extends Notifier<PlayerState> {
         }
       }, onError: (Object _, StackTrace _) {}),
     );
+  }
+
+  /// 迟到结果裁决后：快照后有效断点已变动且领先当前播放位置时登记保护（会话仍有效、
+  /// 请求发出后未成功 seek）。
+  Future<void> _protectEffectiveSince(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    int revision,
+    int seekSeq,
+  ) async {
+    if (!_mayApplyAsyncResult()) {
+      return;
+    }
+    final int? effective;
+    try {
+      effective = await outbox.effectiveSince(
+        stamp,
+        config.episodeId,
+        revision,
+      );
+    } catch (_) {
+      return;
+    }
+    if (effective == null ||
+        !_mayApplyAsyncResult() ||
+        _seekSuccessSeq != seekSeq) {
+      return;
+    }
+    _protectLateRemote(effective);
   }
 
   void _protectLateRemote(int remotePosition) {
