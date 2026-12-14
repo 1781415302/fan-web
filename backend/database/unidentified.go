@@ -10,8 +10,15 @@ import (
 )
 
 // ReplaceUnidentified 在单个事务内清空未识别表并写入 rows。
-// 传入空切片则只清空，不插入。
+// 传入空切片则只清空，不插入。保留兼容：全库扫描窗口活跃时拒绝整表覆盖，
+// 返回 ErrInboxScanBusy（契约 4.2）。
 func ReplaceUnidentified(rows []models.UnidentifiedFile) error {
+	inboxMu.Lock()
+	defer inboxMu.Unlock()
+	if activeInboxScan != nil {
+		return ErrInboxScanBusy
+	}
+
 	tx, err := DB.Begin()
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
@@ -46,6 +53,8 @@ func ReplaceUnidentified(rows []models.UnidentifiedFile) error {
 // 已存在时只更新 reason / candidates / updated_at，不影响表内其他条目（区别于
 // ReplaceUnidentified 的整表覆盖）。row.FilePath 先把 \ 统一替换为 / 再落库。
 // 传入空切片为零操作；任一 row.FileName Trim 后为空时返回参数错误且不写入任何行。
+// 事务内重读归属，已被认领的文件不再写回（避免确认先完成又被辅助迟到写回）。
+// 持 inboxMu 串行登记：提交成功后把全部涉及键记入活跃全库扫描窗口（含被排除的键）。
 func UpsertUnidentifiedFiles(rows []models.UnidentifiedFile) error {
 	if len(rows) == 0 {
 		return nil
@@ -56,11 +65,19 @@ func UpsertUnidentifiedFiles(rows []models.UnidentifiedFile) error {
 		}
 	}
 
+	inboxMu.Lock()
+	defer inboxMu.Unlock()
+
 	tx, err := DB.Begin()
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
 	defer tx.Rollback()
+
+	associated, err := fwbLoadAssociations(tx)
+	if err != nil {
+		return err
+	}
 
 	stmt, err := tx.Prepare(
 		"INSERT INTO unidentified_files (file_path, file_name, reason, candidates) VALUES (?, ?, ?, ?) " +
@@ -71,32 +88,50 @@ func UpsertUnidentifiedFiles(rows []models.UnidentifiedFile) error {
 	}
 	defer stmt.Close()
 
+	keys := make([]FileKey, 0, len(rows))
 	for _, row := range rows {
+		filePath := strings.ReplaceAll(row.FilePath, "\\", "/")
+		key := NewFileKey(filePath, row.FileName)
+		keys = append(keys, key)
+		if _, claimed := associated[key]; claimed {
+			continue
+		}
 		candidates, err := marshalCandidates(row.Candidates)
 		if err != nil {
 			return err
 		}
-		filePath := strings.ReplaceAll(row.FilePath, "\\", "/")
 		if _, err := stmt.Exec(filePath, row.FileName, row.Reason, candidates); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	markInboxKeysLocked(keys)
+	return nil
 }
 
 // DeleteUnidentifiedByDir 删除指定目录下的全部未识别条目。两端路径统一把反斜杠替换为
 // 斜杠后再比较（与 IsFileAssociated 一致），兼容 Windows（\）与类 Unix（/）分隔符混存。
+// 持 inboxMu 串行登记：成功后（即使命中 0 行）把整个目录记入活跃全库扫描窗口。
 func DeleteUnidentifiedByDir(filePath string) error {
-	_, err := DB.Exec(
+	inboxMu.Lock()
+	defer inboxMu.Unlock()
+
+	if _, err := DB.Exec(
 		"DELETE FROM unidentified_files WHERE REPLACE(file_path, '\\', '/') = REPLACE(?, '\\', '/')",
 		filePath,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	markInboxDirLocked(filePath)
+	return nil
 }
 
 // DeleteUnidentifiedFiles 只删除指定目录下显式列出的文件名，不清空整个目录。
 // names 为空时为零操作。含空文件名时返回错误。目录比较两端统一把反斜杠替换为斜杠
-// （与 IsFileAssociated 一致）。
+// （与 IsFileAssociated 一致）。持 inboxMu 串行登记：提交成功后（即使命中 0 行）
+// 把全部涉及键记入活跃全库扫描窗口。
 func DeleteUnidentifiedFiles(dir string, names []string) error {
 	if len(names) == 0 {
 		return nil
@@ -106,6 +141,9 @@ func DeleteUnidentifiedFiles(dir string, names []string) error {
 			return fmt.Errorf("DeleteUnidentifiedFiles: 文件名不得为空")
 		}
 	}
+
+	inboxMu.Lock()
+	defer inboxMu.Unlock()
 
 	tx, err := DB.Begin()
 	if err != nil {
@@ -122,12 +160,18 @@ func DeleteUnidentifiedFiles(dir string, names []string) error {
 	}
 	defer stmt.Close()
 
+	keys := make([]FileKey, 0, len(names))
 	for _, name := range names {
 		if _, err := stmt.Exec(dir, name); err != nil {
 			return err
 		}
+		keys = append(keys, NewFileKey(dir, name))
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	markInboxKeysLocked(keys)
+	return nil
 }
 
 // NormalizePaging 夹紧分页参数：page<1 按 1；pageSize<1 按 50，>100 按 100。
