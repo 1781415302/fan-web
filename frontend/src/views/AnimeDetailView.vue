@@ -1,3 +1,11 @@
+<script lang="ts">
+import { reactive as moduleReactive } from 'vue'
+
+// 同一番剧在途的保存请求（模块级）：写锁只在请求真正结束时解除，取消/重开表单、切换番剧、
+// 详情页卸载再进入都不会解除，保证同一番剧的保存串行，后提交的修改不会被先发出的旧请求覆盖。
+const savingAnimeIds = moduleReactive(new Set<number>())
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -35,6 +43,8 @@ const scanning = ref(false)
 const rebinding = ref(false)
 const rebindBangumiId = ref<number | ''>('')
 const saving = ref(false)
+// 当前路由番剧仍有保存在途：提交按钮禁用，saveEdit 拒绝再次提交。
+const saveLocked = computed(() => savingAnimeIds.has(animeId.value))
 const showEdit = ref(false)
 const coverFailed = ref(false)
 const showFullSummary = ref(false)
@@ -146,7 +156,7 @@ async function load() {
 function openEdit() {
   if (!anime.value) return
   editSession += 1
-  // 新的编辑会话从可提交状态开始；旧会话在途保存的 finally 不再复位 saving。
+  // 新的编辑会话复位本会话的“保存中”显示；同一番剧的在途写锁（saveLocked）不受影响。
   saving.value = false
   editAnimeId = anime.value.id
   editForm.title = anime.value.title
@@ -165,8 +175,11 @@ async function saveEdit() {
     return
   }
   const id = animeId.value
+  // 同一番剧上一次保存尚未结束：不再发出第二个写请求。
+  if (savingAnimeIds.has(id)) return
   const seq = routeSeq
   const session = editSession
+  savingAnimeIds.add(id)
   saving.value = true
   error.value = ''
   // ep_count 允许为 '' 或小数输入，提交前统一归一化为非负整数（后端字段为 int）。
@@ -186,8 +199,11 @@ async function saveEdit() {
     }
   } catch (e: unknown) {
     if (!isOpOwned(seq, id)) return
+    // 与成功分支同样校验编辑会话：已重新打开新表单时，旧会话的失败不提示到新会话上。
+    if (session !== editSession && showEdit.value) return
     error.value = e instanceof ApiError ? e.message : '保存失败'
   } finally {
+    savingAnimeIds.delete(id)
     if (isOpOwned(seq, id) && session === editSession) saving.value = false
   }
 }
@@ -616,7 +632,8 @@ onBeforeUnmount(() => {
           <div class="form-field"><label for="edit-file-path">文件目录</label><input id="edit-file-path" v-model="editForm.file_path" type="text" placeholder="留空则扫描根目录" /></div>
         </div>
         <div class="form-actions">
-          <button type="submit" class="primary-btn" :disabled="saving">{{ saving ? '保存中...' : '保存修改' }}</button>
+          <button type="submit" class="primary-btn" :disabled="saving || saveLocked">{{ saving ? '保存中...' : '保存修改' }}</button>
+          <p v-if="saveLocked && !saving" class="meta" role="status">上一次保存尚未完成，完成后可再次提交</p>
           <button type="button" class="action-btn" @click="closeEdit">取消</button>
         </div>
       </form>
