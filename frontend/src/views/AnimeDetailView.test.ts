@@ -547,6 +547,26 @@ describe('R22-6 cross-tab session change invalidates the missing-episode cleanup
     wrapper.unmount()
   })
 
+  it('R22-6 silent session change during the post-cleanup reload: the cleaned count is not shown', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    asMock(deleteMissing).mockResolvedValue({ deleted: 1 })
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    const pendingReload = deferred<typeof ep4[]>()
+    asMock(listEpisodes).mockReturnValue(pendingReload.promise)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    await flushPromises()
+    expect(deleteMissing).toHaveBeenCalledTimes(1)
+    otherTabSwitch('tok-b', false)
+    pendingReload.resolve([ep4])
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已清理')
+    expect(wrapper.text()).toContain('请重新预览')
+    expect(findButton(wrapper, '清理失效剧集')!.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('R22-6 the storage listener is removed on unmount', async () => {
     const removeSpy = vi.spyOn(window, 'removeEventListener')
     const wrapper = mountDetail(true)

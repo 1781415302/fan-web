@@ -255,6 +255,7 @@ async function handleDeleteMissing() {
     missingPreview.value = null
     await load()
     if (generation !== cleanupGeneration) return
+    if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
     cleanupMessage.value = `已清理 ${result.deleted} 集失效剧集`
   } catch (e: unknown) {
     if (generation !== cleanupGeneration) return
