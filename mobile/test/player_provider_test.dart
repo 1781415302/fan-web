@@ -248,6 +248,7 @@ void main() {
   _fwpTests();
   _r22Tests();
   _r22bTests();
+  _r22cTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -3804,6 +3805,149 @@ void _r22bTests() {
         hasLength(1),
       );
       expect(_resumeRecords(natives).single['position'], 510);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+  });
+}
+
+/// R22C-P1_1 共用：首播远端在途时播到 203 退出（暂存 203），旧请求 gate 仍未完成。
+Future<(_RouteHarness, _ScriptedProgressApi, Completer<void>)> _r22cExitHeld203(
+  WidgetTester tester,
+) async {
+  final (harness, progress, _) = await _r22bPendingStart(tester);
+  final firstGate = progress.progressGate!;
+  harness.natives.players.single.setPosition(const Duration(seconds: 203));
+  await _settleIo(tester, 2);
+  await tester.tap(find.byTooltip('退出播放器'));
+  await _settleIo(tester, 60);
+  expect(tester.takeException(), isNull);
+  expect(find.byType(PlayerScreen), findsNothing);
+  // 暂存未落盘：缓存仍为 200，无上报。
+  expect(_outboxRecords(harness.natives), isEmpty);
+  expect(_resumeRecords(harness.natives).single['position'], 200);
+  return (harness, progress, firstGate);
+}
+
+/// R22C-P1_1：立即重开同一集；新请求同样弱网超时（独立 gate），从缓存 200 起播。
+Future<(PlayerNotifier, Completer<void>)> _r22cReopen(
+  WidgetTester tester,
+  _RouteHarness harness,
+  _ScriptedProgressApi progress,
+) async {
+  final secondGate = Completer<void>();
+  progress.progressGate = secondGate;
+  await tester.tap(find.byKey(const Key('open-player')));
+  await _settleIo(tester, 20);
+  final natives = harness.natives;
+  expect(natives.players, hasLength(2));
+  final config = _routeConfig(100, episodeNumber: 1);
+  final player = natives.players.last;
+  await _elapse(tester, const Duration(milliseconds: 900));
+  expect(player.opened.single.start, const Duration(seconds: 200));
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(const Duration(seconds: 200));
+  await _settleIo(tester);
+  expect(harness.stateOf(config).isRestoring, isFalse);
+  return (harness.container.read(playerProvider(config).notifier), secondGate);
+}
+
+Iterable<int> _r22cReportedPositions(_ScriptedProgressApi progress) => progress
+    .reports
+    .where((c) => c.episodeId == 100 && c.position > 0)
+    .map((c) => c.position);
+
+void _r22cTests() {
+  group('R22C-P1_1 旧会话暂存补写不覆盖新会话断点', () {
+    Future<void> runReopenScenario(
+      WidgetTester tester,
+      void Function(_ScriptedProgressApi progress) settleOld,
+    ) async {
+      final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+      final (notifier, secondGate) = await _r22cReopen(
+        tester,
+        harness,
+        progress,
+      );
+      final player = harness.natives.players.last;
+      await notifier.seek(const Duration(seconds: 720));
+      await _settleIo(tester, 2);
+      player.setPosition(const Duration(seconds: 720));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_r22cReportedPositions(progress), [720]);
+      expect(_resumeRecords(harness.natives).single['position'], 720);
+
+      // 第一次播放的旧请求迟到返回。
+      settleOld(progress);
+      firstGate.complete();
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress), [720]);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 720);
+
+      // 新会话自身的在途请求随后结束，也不改变 720。
+      secondGate.complete();
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress), [720]);
+      expect(_resumeRecords(harness.natives).single['position'], 720);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    }
+
+    testWidgets('R22C-P1_1 退出后重开跳到 720 保存，旧请求迟到失败：不补写 203、缓存保持 720', (
+      tester,
+    ) async {
+      await runReopenScenario(
+        tester,
+        (progress) => progress.progressError = StateError('offline'),
+      );
+    });
+
+    testWidgets('R22C-P1_1 退出后重开跳到 720 保存，旧请求迟到返回较低远端：不补写 203、缓存保持 720', (
+      tester,
+    ) async {
+      await runReopenScenario(
+        tester,
+        (progress) => progress.remotePositions[100] = 100,
+      );
+    });
+
+    testWidgets('R22C-P1_1 正常退出后旧请求迟到失败：无更新进度时仍补写暂存 203', (tester) async {
+      final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+      progress.progressError = StateError('offline');
+      firstGate.complete();
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress), [203]);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 203);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22C-P1_1 正常退出后旧请求迟到返回较低远端：无更新进度时仍补写暂存 203', (tester) async {
+      final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+      progress.remotePositions[100] = 100;
+      firstGate.complete();
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress), [203]);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 203);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22C-P1_1 重开同一集但新会话尚未保存：旧请求迟到失败仍补写 203', (tester) async {
+      final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+      final (_, secondGate) = await _r22cReopen(tester, harness, progress);
+      progress.progressError = StateError('offline');
+      firstGate.complete();
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress), [203]);
+      expect(_resumeRecords(harness.natives).single['position'], 203);
+      secondGate.complete();
+      await _settleIo(tester, 30);
       expect(tester.takeException(), isNull);
       await harness.unmount();
     });

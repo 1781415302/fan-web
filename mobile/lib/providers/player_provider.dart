@@ -297,9 +297,16 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// 远端断点查询已超时但仍在途：期间非已看的自动进度写只暂存最新一次（不落盘），
   /// 由迟到结果裁决——远端领先则丢弃暂存，否则（含请求失败）补写暂存，不丢进度。
   /// 用户主动 seek 成功即结束在途协调并丢弃暂存。暂存同步捕获身份与发件箱，
-  /// 释放（退出/换集）后迟到结果仍可裁决。
+  /// 释放（退出/换集）后迟到结果仍可裁决。暂存时向发件箱取写入次序 order，补写经
+  /// [ProgressOutbox.persistIfNoNewer] 在同一存储操作内核对：其后同身份同集已有更新
+  /// 进度落盘（如重开同集的新会话已保存）则放弃补写。
   bool _remoteResumeInFlight = false;
-  ({ProgressOutbox outbox, SessionStamp stamp, PendingProgress record})?
+  ({
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    PendingProgress record,
+    int order,
+  })?
   _heldProgress;
 
   /// 用户主动 seek 成功次数；迟到远端断点只在请求发出后没有成功 seek 时才保护
@@ -655,7 +662,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
         (remotePosition != null && held.record.position <= remotePosition)) {
       return;
     }
-    final persisted = held.outbox.persist(held.stamp, held.record);
+    final persisted = held.outbox.persistIfNoNewer(
+      held.stamp,
+      held.record,
+      held.order,
+    );
     unawaited(
       persisted.then<void>((ok) {
         if (ok) {
@@ -1657,7 +1668,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
       updatedAt: DateTime.now().toUtc().toIso8601String(),
     );
     if (hold) {
-      _heldProgress = (outbox: outbox, stamp: stamp, record: record);
+      _heldProgress = (
+        outbox: outbox,
+        stamp: stamp,
+        record: record,
+        order: outbox.reserveWriteOrder(),
+      );
       return Future<bool>.value(true);
     }
     // 实际写入晚于任何暂存，暂存作废。

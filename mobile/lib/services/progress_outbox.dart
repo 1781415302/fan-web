@@ -86,6 +86,13 @@ class ProgressOutbox {
   /// persist 最近一次签发的时间戳，保证新写严格递增。
   DateTime? _lastIssued;
 
+  /// 进程内全局递增的写入次序：persist 入队与 [reserveWriteOrder] 都同步取号，
+  /// 反映自动进度写的原始发起顺序。
+  int _writeOrder = 0;
+
+  /// 按身份键记录最近一次已落盘（含合并）persist 的写入次序，供 [persistIfNoNewer] 判定。
+  final Map<String, int> _persistedOrders = <String, int>{};
+
   /// 已排入网络链但尚未开始的单集补报：同键只安排一次后继。
   final Map<String, ({SessionStamp owner, Future<bool> future})>
   _queuedFlushes = <String, ({SessionStamp owner, Future<bool> future})>{};
@@ -100,7 +107,26 @@ class ProgressOutbox {
   /// 签发严格递增的 UTC 时间戳（至少比旧值晚 1 微秒），忽略 record.updatedAt。
   /// 内容与已有待发记录相同时视为合并，不重写。只负责落盘，补报由调用方随后
   /// 异步调用 [flushEpisode]。
-  Future<bool> persist(SessionStamp owner, PendingProgress record) {
+  Future<bool> persist(SessionStamp owner, PendingProgress record) =>
+      _persistOrdered(owner, record, ++_writeOrder, onlyIfNoNewer: false);
+
+  /// 同步签发一个写入次序：暂存（不落盘）的自动进度在暂存时取号，记录其原始写入顺序。
+  int reserveWriteOrder() => ++_writeOrder;
+
+  /// 条件补写：在同一存储链操作内先核对同身份同集自 [order] 之后是否已有更新的 persist
+  /// 落盘；有则放弃（返回 false，不落盘、调用方不得补报），否则按 [persist] 写入。
+  Future<bool> persistIfNoNewer(
+    SessionStamp owner,
+    PendingProgress record,
+    int order,
+  ) => _persistOrdered(owner, record, order, onlyIfNoNewer: true);
+
+  Future<bool> _persistOrdered(
+    SessionStamp owner,
+    PendingProgress record,
+    int order, {
+    required bool onlyIfNoNewer,
+  }) {
     if (!_belongsTo(owner, record) || record.position < 0 || !_owns(owner)) {
       return Future<bool>.value(false);
     }
@@ -110,6 +136,11 @@ class ProgressOutbox {
         return false;
       }
       final key = record.identityKey;
+      final newest = _persistedOrders[key] ?? 0;
+      if (onlyIfNoNewer && newest > order) {
+        // 暂存之后同身份同集已有更新的进度落盘：旧暂存不得覆盖。
+        return false;
+      }
       final pending = _readStore(_storageKey);
       final existing = pending[key];
       final confirmed = _readResumeOrNull()?[key];
@@ -124,6 +155,7 @@ class ProgressOutbox {
           existing.position == position &&
           existing.watched == watched) {
         // 定时器、暂停、退出等重复触发同一快照：合并，不产生新写。
+        _persistedOrders[key] = order > newest ? order : newest;
         return true;
       }
       final updatedAt = _nextTimestamp([
@@ -144,6 +176,7 @@ class ProgressOutbox {
       }
       await _writeStore(_storageKey, pending);
       _touch(key);
+      _persistedOrders[key] = order > newest ? order : newest;
       return true;
     });
   }
