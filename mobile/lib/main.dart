@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'models/session_stamp.dart';
 import 'providers/auth_provider.dart';
 import 'router.dart';
 import 'services/progress_outbox.dart';
@@ -51,20 +52,45 @@ class _FanWebAppState extends ConsumerState<FanWebApp>
     }
   }
 
+  /// 前台恢复补报的在途任务：同一会话重复的恢复事件合并为一次。
+  Future<void>? _resumeSync;
+  SessionStamp? _resumeSyncStamp;
+
   void _onAppResumed() {
     final auth = ref.read(authProvider);
-    // 会话降级时尝试恢复
+    final stamp = auth.stamp;
+    if (stamp == null) {
+      return;
+    }
+    // 会话降级时只尝试恢复；成功后由 AuthNotifier 补报一次，这里不再补报。
+    // retrySession 自身按原 stamp 合并在途请求。
     if (auth.isSessionDegraded) {
-      unawaited(ref.read(authProvider.notifier).retrySession());
+      unawaited(
+        ref
+            .read(authProvider.notifier)
+            .retrySession()
+            .catchError((Object _) {}),
+      );
+      return;
     }
-    // 尝试同步 outbox 中的待上传进度
-    final user = auth.user;
-    final serverUrl = auth.serverUrl;
-    final token = auth.token;
-    if (user != null && serverUrl != null && token != null && token.isNotEmpty) {
-      final outbox = ref.read(progressOutboxProvider);
-      unawaited(outbox.syncAll(serverUrl, user.id, token));
+    // 正常登录：同一会话已有在途补报时合并，不重复排队。
+    if (_resumeSync != null && _resumeSyncStamp == stamp) {
+      return;
     }
+    final outbox = ref.read(progressOutboxProvider);
+    late final Future<void> future;
+    future = outbox
+        .syncAll(stamp.serverUrl, stamp.userId, stamp.token)
+        .catchError((Object _) {})
+        .whenComplete(() {
+          if (identical(_resumeSync, future)) {
+            _resumeSync = null;
+            _resumeSyncStamp = null;
+          }
+        });
+    _resumeSync = future;
+    _resumeSyncStamp = stamp;
+    unawaited(future);
   }
 
   @override
