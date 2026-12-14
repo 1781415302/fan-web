@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -471,20 +472,55 @@ class _AnimeDetailScreenState extends ConsumerState<AnimeDetailScreen> {
         if (confirmed != true || !mounted) {
           return;
         }
-        await ref.read(downloadProvider.notifier).delete(serverUrl, episode.id);
+        await _runDownloadAction(
+          () =>
+              ref.read(downloadProvider.notifier).delete(serverUrl, episode.id),
+          '删除失败，请重试',
+        );
       case DownloadStatus.downloading:
       case DownloadStatus.queued:
-        await ref.read(downloadProvider.notifier).cancel(serverUrl, episode.id);
+        await _runDownloadAction(
+          () =>
+              ref.read(downloadProvider.notifier).cancel(serverUrl, episode.id),
+          '取消失败，请重试',
+        );
       case DownloadStatus.idle:
       case DownloadStatus.failed:
-        await ref
-            .read(downloadProvider.notifier)
-            .enqueue(
-              serverUrl: serverUrl,
-              episode: episode,
-              animeTitle: _displayTitle(anime),
-            );
+        await _runDownloadAction(
+          () => ref
+              .read(downloadProvider.notifier)
+              .enqueue(
+                serverUrl: serverUrl,
+                episode: episode,
+                animeTitle: _displayTitle(anime),
+              ),
+          '加入下载失败，请重试',
+        );
     }
+  }
+
+  /// 下载操作的预期失败（文件删除失败 [FileSystemException]、下载索引未就绪/恢复失败
+  /// [StateError]）只提示可重试错误，不谎报成功；条目状态仍由 downloadProvider 按实际结果给出。
+  Future<void> _runDownloadAction(
+    Future<void> Function() action,
+    String failureMessage,
+  ) async {
+    try {
+      await action();
+    } on FileSystemException {
+      _showDownloadError(failureMessage);
+    } on StateError {
+      _showDownloadError(failureMessage);
+    }
+  }
+
+  void _showDownloadError(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   static String _displayTitle(Anime anime) {
