@@ -645,8 +645,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
     int requestOrder,
     bool tolerateOlder,
   ) async {
+    final bool accepted;
     try {
-      return await outbox.acceptRemote(
+      accepted = await outbox.acceptRemote(
         stamp,
         remote,
         revision,
@@ -656,6 +657,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
     } catch (_) {
       return false;
     }
+    if (accepted && tolerateOlder) {
+      // 容忍分支可能以本查询结果写入 pending（被取代的旧补写已上报时），照常异步补报；
+      // 无 pending 时补报直接跳过。
+      unawaited(_flushInBackground(outbox, stamp, remote.episodeId));
+    }
+    return accepted;
   }
 
   /// 超时后迟到的远端断点：只更新确认缓存与已看状态，不再定位；领先当前播放位置时

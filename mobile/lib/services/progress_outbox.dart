@@ -103,6 +103,11 @@ class ProgressOutbox {
   /// 按身份键记录当前 pending 由哪次 persist（写入次序）写入，确认时沿用该次序。
   final Map<String, int> _pendingOrders = <String, int>{};
 
+  /// 按身份键记录最近一次 [_confirmSent] 确认后的版本号，以及正在发送中的键：
+  /// 供 [acceptRemote] 容忍分支判断被取代的较早写入是否已（或正在）上报到服务端。
+  final Map<String, int> _confirmedRevisions = <String, int>{};
+  final Set<String> _sendingKeys = <String>{};
+
   /// 已排入网络链但尚未开始的单集补报：同键只安排一次后继。
   final Map<String, ({SessionStamp owner, Future<bool> future})>
   _queuedFlushes = <String, ({SessionStamp owner, Future<bool> future})>{};
@@ -315,6 +320,11 @@ class ProgressOutbox {
               (_touchOrders[key] ?? 0) < requestOrder)) {
         return false;
       }
+      // 被容忍的较早写入已确认上报或正在发送：服务端可能停在更低的旧位置，接受后需重新上报。
+      final reassert =
+          changed &&
+          ((_confirmedRevisions[key] ?? 0) > revision ||
+              _sendingKeys.contains(key));
       try {
         final pending = _readStore(_storageKey);
         if (pending.containsKey(key)) {
@@ -333,25 +343,39 @@ class ProgressOutbox {
             ? progress.position
             : (current?.position ?? 0);
         final watched = progress.watched || (current?.watched ?? false);
-        if (current != null &&
-            current.position == position &&
-            current.watched == watched) {
-          return true;
+        if (current == null ||
+            current.position != position ||
+            current.watched != watched) {
+          resume[key] = PendingProgress(
+            serverUrl: owner.serverUrl,
+            userId: owner.userId,
+            episodeId: progress.episodeId,
+            position: position,
+            watched: watched,
+            updatedAt: _remoteTimestamp(progress.updatedAt),
+          );
+          _trimResume(resume, owner.serverUrl, owner.userId);
+          await _writeStore(_resumeKey, resume);
+          _touch(key, order: requestOrder);
+          if (requestOrder != null &&
+              requestOrder > (_persistedOrders[key] ?? 0)) {
+            _persistedOrders[key] = requestOrder;
+          }
         }
-        resume[key] = PendingProgress(
-          serverUrl: owner.serverUrl,
-          userId: owner.userId,
-          episodeId: progress.episodeId,
-          position: position,
-          watched: watched,
-          updatedAt: _remoteTimestamp(progress.updatedAt),
-        );
-        _trimResume(resume, owner.serverUrl, owner.userId);
-        await _writeStore(_resumeKey, resume);
-        _touch(key, order: requestOrder);
-        if (requestOrder != null &&
-            requestOrder > (_persistedOrders[key] ?? 0)) {
-          _persistedOrders[key] = requestOrder;
+        if (reassert && position > 0) {
+          // 以本查询次序写 pending，由调用方随后触发的补报重新上报远端位置。
+          final again = _readStore(_storageKey);
+          again[key] = PendingProgress(
+            serverUrl: owner.serverUrl,
+            userId: owner.userId,
+            episodeId: progress.episodeId,
+            position: position,
+            watched: watched,
+            updatedAt: _nextTimestamp([resume[key]?.updatedAt]),
+          );
+          await _writeStore(_storageKey, again);
+          _pendingOrders[key] = requestOrder!;
+          _touch(key, order: requestOrder);
         }
         return true;
       } on StateError {
@@ -504,6 +528,21 @@ class ProgressOutbox {
     if (record == null) {
       return (outcome: _SendOutcome.skipped, watched: false);
     }
+    // 发送到确认完成之前登记为发送中（网络链串行，同键不会并发）。
+    _sendingKeys.add(key);
+    try {
+      return await _sendRecord(owner, key, record);
+    } finally {
+      _sendingKeys.remove(key);
+    }
+  }
+
+  Future<({_SendOutcome outcome, bool watched})> _sendRecord(
+    SessionStamp owner,
+    String key,
+    PendingProgress record,
+  ) async {
+    const stopped = (outcome: _SendOutcome.stopped, watched: false);
     try {
       await _progressApi.reportProgress(
         record.episodeId,
@@ -520,7 +559,7 @@ class ProgressOutbox {
             if (!_owns(owner)) {
               return;
             }
-            await _removeIfMatchedLocked(record!);
+            await _removeIfMatchedLocked(record);
             final resume = _readStore(_resumeKey);
             if (resume.remove(key) != null) {
               await _writeStore(_resumeKey, resume);
@@ -571,6 +610,7 @@ class ProgressOutbox {
           await _writeStore(_resumeKey, resume);
           _touch(key, order: order);
           await _removeIfMatchedLocked(sent, order: order);
+          _confirmedRevisions[key] = _revisions[key] ?? 0;
         } else if (sent.watched && !current.watched) {
           pending[key] = _withWatched(current);
           await _writeStore(_storageKey, pending);

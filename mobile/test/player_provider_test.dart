@@ -4109,6 +4109,39 @@ void _r22dTests() {
       }
     }
 
+    for (final old in [_R22dOld.fail, _R22dOld.lower100]) {
+      testWidgets(
+        'R22D-P1_1 旧请求先返回、旧结果 ${old.name}：旧补写已上报 203 后，新请求 720 自动重新上报，服务端不倒退',
+        (tester) async {
+          final (harness, progress, _) = await _r22dCross(
+            tester,
+            oldFirst: true,
+            old: old,
+          );
+          // 旧会话补写的 203 已上报到服务端。
+          expect(_r22cReportedPositions(progress), contains(203));
+          // 无需任何用户操作，服务端最后收到的是新请求的 720。
+          expect(_r22cReportedPositions(progress).last, 720);
+          expect(_outboxRecords(harness.natives), isEmpty);
+          expect(_resumeRecords(harness.natives).single['position'], 720);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+    }
+
+    testWidgets('R22D-P1_1 旧请求先返回 mid350（未上报）：新请求 720 不额外重新上报', (tester) async {
+      final (harness, progress, _) = await _r22dCross(
+        tester,
+        oldFirst: true,
+        old: _R22dOld.mid350,
+      );
+      expect(_r22cReportedPositions(progress), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 720);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
     for (final oldFirst in [true, false]) {
       final order = oldFirst ? '旧请求先返回' : '新请求先返回';
       testWidgets('R22D-P1_1 $order后在新会话主动回看到 50：保存 50，不被旧结果或 720 覆盖', (
