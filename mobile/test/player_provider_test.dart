@@ -249,6 +249,7 @@ void main() {
   _r22Tests();
   _r22bTests();
   _r22cTests();
+  _r22dTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -4002,5 +4003,136 @@ void _r22cTests() {
       expect(tester.takeException(), isNull);
       await harness.unmount();
     });
+  });
+}
+
+/// R22D-P1_1 旧请求的迟到结果：失败 / 较低远端 100 / 高于暂存但低于新请求的 350。
+enum _R22dOld { fail, lower100, mid350 }
+
+void _r22dApplyOld(_ScriptedProgressApi progress, _R22dOld old) {
+  switch (old) {
+    case _R22dOld.fail:
+      progress.progressError = StateError('offline');
+    case _R22dOld.lower100:
+      progress.remotePositions[100] = 100;
+    case _R22dOld.mid350:
+      progress.remotePositions[100] = 350;
+  }
+}
+
+/// R22D-P1_1：首播暂存 203 退出后立即重开同集，新远端查询已发出（独立 gate），
+/// 两个请求按 [oldFirst] 指定顺序返回；新请求返回 720。返回新会话 notifier 与配置。
+Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)> _r22dCross(
+  WidgetTester tester, {
+  required bool oldFirst,
+  required _R22dOld old,
+}) async {
+  final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+  final secondGate = Completer<void>();
+  progress.progressGate = secondGate;
+  await tester.tap(find.byKey(const Key('open-player')));
+  await _settleIo(tester, 5);
+  final natives = harness.natives;
+  expect(natives.players, hasLength(2));
+  // 新会话的远端查询已发出，尚在 800ms 等待窗口内。
+  expect(progress.getCount, 2);
+
+  Future<void> releaseOld() async {
+    _r22dApplyOld(progress, old);
+    firstGate.complete();
+    await _settleIo(tester, 10);
+  }
+
+  Future<void> releaseNew() async {
+    progress.progressError = null;
+    progress.remotePositions[100] = 720;
+    secondGate.complete();
+    await _settleIo(tester, 10);
+  }
+
+  if (oldFirst) {
+    await releaseOld();
+    await releaseNew();
+  } else {
+    await releaseNew();
+  }
+  final config = _routeConfig(100, episodeNumber: 1);
+  final player = natives.players.last;
+  await _settleIo(tester, 20);
+  expect(player.opened.single.start, const Duration(seconds: 720));
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(const Duration(seconds: 720));
+  await _settleIo(tester);
+  expect(harness.stateOf(config).isRestoring, isFalse);
+  if (!oldFirst) {
+    await releaseOld();
+    await _settleIo(tester, 20);
+  }
+  return (
+    harness,
+    progress,
+    harness.container.read(playerProvider(config).notifier),
+  );
+}
+
+void _r22dTests() {
+  group('R22D-P1_1 重开同集两次远端查询交叉返回', () {
+    for (final oldFirst in [true, false]) {
+      for (final old in _R22dOld.values) {
+        final order = oldFirst ? '旧请求先返回' : '新请求先返回';
+        testWidgets(
+          'R22D-P1_1 $order、旧结果 ${old.name}：恢复到新请求的 720，再播 5 秒缓存 725',
+          (tester) async {
+            final (harness, progress, notifier) = await _r22dCross(
+              tester,
+              oldFirst: oldFirst,
+              old: old,
+            );
+            final natives = harness.natives;
+            expect(_resumeRecords(natives).single['position'], 720);
+            final player = natives.players.last;
+            player.setPosition(const Duration(seconds: 725));
+            await _settleIo(tester, 2);
+            await notifier.pause();
+            await _settleIo(tester, 20);
+            expect(_outboxRecords(natives), isEmpty);
+            expect(_resumeRecords(natives).single['position'], 725);
+            expect(_r22cReportedPositions(progress).last, 725);
+            if (!oldFirst) {
+              // 新请求已写缓存后，旧会话暂存的 203 不再补写或上报。
+              expect(_r22cReportedPositions(progress), isNot(contains(203)));
+            }
+            expect(tester.takeException(), isNull);
+            await harness.unmount();
+          },
+        );
+      }
+    }
+
+    for (final oldFirst in [true, false]) {
+      final order = oldFirst ? '旧请求先返回' : '新请求先返回';
+      testWidgets('R22D-P1_1 $order后在新会话主动回看到 50：保存 50，不被旧结果或 720 覆盖', (
+        tester,
+      ) async {
+        final (harness, progress, notifier) = await _r22dCross(
+          tester,
+          oldFirst: oldFirst,
+          old: _R22dOld.lower100,
+        );
+        final natives = harness.natives;
+        final player = natives.players.last;
+        await notifier.seek(const Duration(seconds: 50));
+        await _settleIo(tester, 2);
+        player.setPosition(const Duration(seconds: 50));
+        await _settleIo(tester, 2);
+        await notifier.pause();
+        await _settleIo(tester, 20);
+        expect(_r22cReportedPositions(progress).last, 50);
+        expect(_outboxRecords(natives), isEmpty);
+        expect(_resumeRecords(natives).single['position'], 50);
+        expect(tester.takeException(), isNull);
+        await harness.unmount();
+      });
+    }
   });
 }

@@ -94,6 +94,15 @@ class ProgressOutbox {
   /// [acceptRemote] 实际写缓存时其远端请求的发起次序，供 [persistIfNoNewer] 判定。
   final Map<String, int> _persistedOrders = <String, int>{};
 
+  /// 按身份键记录带写入次序的变动中最大的次序（persist 落盘、其确认、带 requestOrder 的
+  /// acceptRemote 写缓存），以及最近一次不带次序变动后的版本号。供 [acceptRemote] 区分
+  /// 快照后的版本变化是否全部来自早于本次远端查询发起的写入（如旧会话补写）。
+  final Map<String, int> _touchOrders = <String, int>{};
+  final Map<String, int> _untaggedRevisions = <String, int>{};
+
+  /// 按身份键记录当前 pending 由哪次 persist（写入次序）写入，确认时沿用该次序。
+  final Map<String, int> _pendingOrders = <String, int>{};
+
   /// 已排入网络链但尚未开始的单集补报：同键只安排一次后继。
   final Map<String, ({SessionStamp owner, Future<bool> future})>
   _queuedFlushes = <String, ({SessionStamp owner, Future<bool> future})>{};
@@ -176,7 +185,8 @@ class ProgressOutbox {
         return false;
       }
       await _writeStore(_storageKey, pending);
-      _touch(key);
+      _touch(key, order: order);
+      _pendingOrders[key] = order;
       _persistedOrders[key] = order > newest ? order : newest;
       return true;
     });
@@ -277,11 +287,17 @@ class ProgressOutbox {
   ///
   /// [requestOrder] 为远端请求发起时经 [reserveWriteOrder] 取得的次序：实际写入缓存时
   /// 按该次序登记为同集最新进度，晚于它暂存的进度补写不受影响，早于它暂存的放弃补写。
+  ///
+  /// [tolerateOlderWrites]（调用方快照无 pending 时）：快照后的版本变化若全部来自次序早于
+  /// [requestOrder] 的写入（如旧会话迟到补写及其确认、旧查询写缓存），视为本查询更新，
+  /// 不因此失效：丢弃这些较早写入留下的 pending 并写入远端；当前会话在查询发起后的新写
+  /// （次序更晚）或不带次序的变动仍使 CAS 失败。
   Future<bool> acceptRemote(
     SessionStamp owner,
     EpisodeProgress progress,
     int revision, {
     int? requestOrder,
+    bool tolerateOlderWrites = false,
   }) {
     if (progress.episodeId <= 0 || !_owns(owner)) {
       return Future<bool>.value(false);
@@ -291,12 +307,25 @@ class ProgressOutbox {
         return false;
       }
       final key = _keyOf(owner, progress.episodeId);
-      if ((_revisions[key] ?? 0) != revision) {
+      final changed = (_revisions[key] ?? 0) != revision;
+      if (changed &&
+          !(tolerateOlderWrites &&
+              requestOrder != null &&
+              (_untaggedRevisions[key] ?? 0) <= revision &&
+              (_touchOrders[key] ?? 0) < requestOrder)) {
         return false;
       }
       try {
-        if (_readStore(_storageKey).containsKey(key)) {
-          return false;
+        final pending = _readStore(_storageKey);
+        if (pending.containsKey(key)) {
+          if (!changed) {
+            return false;
+          }
+          // 快照时无 pending：它由早于本查询的写入（旧会话补写）留下，由本查询结果取代。
+          pending.remove(key);
+          await _writeStore(_storageKey, pending);
+          _pendingOrders.remove(key);
+          _touch(key, order: requestOrder);
         }
         final resume = _readStore(_resumeKey);
         final current = resume[key];
@@ -319,7 +348,7 @@ class ProgressOutbox {
         );
         _trimResume(resume, owner.serverUrl, owner.userId);
         await _writeStore(_resumeKey, resume);
-        _touch(key);
+        _touch(key, order: requestOrder);
         if (requestOrder != null &&
             requestOrder > (_persistedOrders[key] ?? 0)) {
           _persistedOrders[key] = requestOrder;
@@ -534,12 +563,14 @@ class ProgressOutbox {
           return true;
         }
         if (_sameContent(current, sent)) {
+          // 确认沿用写入该 pending 的 persist 次序。
+          final order = _pendingOrders[key];
           final resume = _readStore(_resumeKey);
           resume[key] = sent;
           _trimResume(resume, sent.serverUrl, sent.userId);
           await _writeStore(_resumeKey, resume);
-          _touch(key);
-          await _removeIfMatchedLocked(sent);
+          _touch(key, order: order);
+          await _removeIfMatchedLocked(sent, order: order);
         } else if (sent.watched && !current.watched) {
           pending[key] = _withWatched(current);
           await _writeStore(_storageKey, pending);
@@ -554,7 +585,10 @@ class ProgressOutbox {
   }
 
   /// removeIfMatched 的私有不入链版本：调用方必须已在存储链内，禁止嵌套排队。
-  Future<void> _removeIfMatchedLocked(PendingProgress record) async {
+  Future<void> _removeIfMatchedLocked(
+    PendingProgress record, {
+    int? order,
+  }) async {
     final all = _readStore(_storageKey);
     final existing = all[record.identityKey];
     if (existing == null || !_sameContent(existing, record)) {
@@ -562,7 +596,8 @@ class ProgressOutbox {
     }
     all.remove(record.identityKey);
     await _writeStore(_storageKey, all);
-    _touch(record.identityKey);
+    _pendingOrders.remove(record.identityKey);
+    _touch(record.identityKey, order: order);
   }
 
   List<PendingProgress> _pendingFor(String serverUrl, int userId) {
@@ -627,8 +662,15 @@ class ProgressOutbox {
   static String _keyOf(SessionStamp owner, int episodeId) =>
       '${owner.serverUrl}|${owner.userId}|$episodeId';
 
-  void _touch(String key) {
-    _revisions[key] = (_revisions[key] ?? 0) + 1;
+  /// 版本号递增；[order] 为该变动的写入次序，缺省视为不带次序的变动。
+  void _touch(String key, {int? order}) {
+    final revision = (_revisions[key] ?? 0) + 1;
+    _revisions[key] = revision;
+    if (order == null) {
+      _untaggedRevisions[key] = revision;
+    } else if (order > (_touchOrders[key] ?? 0)) {
+      _touchOrders[key] = order;
+    }
   }
 
   static int _firstPositive(List<int?> candidates) {
