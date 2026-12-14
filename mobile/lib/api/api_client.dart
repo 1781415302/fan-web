@@ -124,9 +124,34 @@ class ApiClient {
   }
 
   // 默认票据只发给本 fan-web 服务：绝对地址指向其他主机时不注入。
+  // 按规范化 URI 比较协议、主机（均不区分大小写）、有效端口（省略时取 80/443
+  // 等默认端口）与 API 路径边界：Dart 会把 https://example.test:443 规范成
+  // https://example.test，字符串前缀比较会误判为跨服。
   static bool _targetsBaseUrl(RequestOptions options) {
     final baseUrl = options.baseUrl;
-    return baseUrl.isNotEmpty && options.uri.toString().startsWith(baseUrl);
+    if (baseUrl.isEmpty) {
+      return false;
+    }
+    final base = Uri.tryParse(baseUrl);
+    final Uri target;
+    try {
+      target = options.uri;
+    } catch (_) {
+      return false;
+    }
+    if (base == null || !base.hasAuthority || !target.hasAuthority) {
+      return false;
+    }
+    if (base.scheme.toLowerCase() != target.scheme.toLowerCase() ||
+        base.host.toLowerCase() != target.host.toLowerCase() ||
+        base.port != target.port) {
+      return false;
+    }
+    final basePath = base.path.replaceFirst(RegExp(r'/+$'), '');
+    final targetPath = target.path;
+    return basePath.isEmpty ||
+        targetPath == basePath ||
+        targetPath.startsWith('$basePath/');
   }
 
   void _advanceSequence() {

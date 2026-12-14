@@ -420,4 +420,108 @@ void main() {
       expect(unauthorizedCalls, 2);
     });
   });
+
+  group('R22-2 ApiClient 规范化 URI 判定请求归属', () {
+    late _GatedAdapter adapter;
+    late ApiClient client;
+
+    const okEnvelope = <String, dynamic>{
+      'code': 0,
+      'message': 'ok',
+      'data': null,
+    };
+
+    setUp(() {
+      adapter = _GatedAdapter();
+      final dio = Dio();
+      dio.httpClientAdapter = adapter;
+      client = ApiClient(dio: dio);
+    });
+
+    // 发出一次请求，返回发到适配器时的 Authorization 头。
+    Future<Object?> authorizationFor(String path) async {
+      final before = adapter.requests.length;
+      final result = client.dio
+          .get<dynamic>(path)
+          .then<Object?>((_) => null, onError: (Object error) => error);
+      for (var i = 0; i < 20 && adapter.requests.length == before; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(adapter.requests, hasLength(before + 1));
+      final header = adapter.requests.last.headers['Authorization'];
+      adapter.respond(before, okEnvelope);
+      await result;
+      return header;
+    }
+
+    for (final server in <String>[
+      'https://example.test:443',
+      'https://EXAMPLE.test',
+      'http://localhost:80',
+      'HTTPS://Example.Test:443/',
+    ]) {
+      test('R22-2 合法地址 $server 的相对请求携带票据', () async {
+        client.configure(server);
+        client.setToken('token-a');
+        expect(await authorizationFor('auth/me'), 'Bearer token-a');
+      });
+    }
+
+    test('R22-2 绝对地址按协议/主机/有效端口/API 路径边界判定', () async {
+      client.configure('https://example.test:443');
+      client.setToken('token-a');
+      // 同源（默认端口省略或显式、主机大小写不同）且在 /api 边界内：注入。
+      expect(
+        await authorizationFor('https://example.test/api/auth/me'),
+        'Bearer token-a',
+      );
+      expect(
+        await authorizationFor('https://Example.TEST:443/api/auth/me'),
+        'Bearer token-a',
+      );
+      expect(
+        await authorizationFor('https://example.test/api'),
+        'Bearer token-a',
+      );
+      // 跨服隔离：协议、主机、端口任一不同均不注入。
+      expect(await authorizationFor('http://example.test/api/auth/me'), isNull);
+      expect(
+        await authorizationFor('https://example.test:8443/api/auth/me'),
+        isNull,
+      );
+      expect(await authorizationFor('https://other.test/api/auth/me'), isNull);
+      // 路径边界：/apix 与 API 之外的路径不注入。
+      expect(await authorizationFor('https://example.test/apix/x'), isNull);
+      expect(await authorizationFor('https://example.test/file'), isNull);
+    });
+
+    test('R22-2 http 默认端口：显式 80 与省略等价，8080 仍隔离', () async {
+      client.configure('http://localhost');
+      client.setToken('token-a');
+      expect(
+        await authorizationFor('http://localhost:80/api/auth/me'),
+        'Bearer token-a',
+      );
+      expect(
+        await authorizationFor('http://localhost:8080/api/auth/me'),
+        isNull,
+      );
+      expect(
+        await authorizationFor('https://localhost/api/auth/me'),
+        isNull,
+      );
+    });
+
+    test('R22-2 会话代次保护不变：组装后换票据的旧请求仍被取消', () async {
+      client.configure('https://example.test:443');
+      client.setToken('token-a');
+      final result = client.dio
+          .get<dynamic>('auth/me')
+          .then<Object?>((_) => null, onError: (Object error) => error);
+      client.setToken('token-b');
+      final error = await result;
+      expect(adapter.requests, isEmpty);
+      expect((error! as DioException).type, DioExceptionType.cancel);
+    });
+  });
 }
