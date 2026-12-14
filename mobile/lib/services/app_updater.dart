@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -8,7 +10,7 @@ import 'package:path_provider/path_provider.dart';
 const _githubOwner = '1781415302';
 const _githubRepo = 'fan-web';
 const _githubApi =
-    'https://api.github.com/repos/$_githubOwner/$_githubRepo/releases/latest';
+    'https://api.github.com/repos/$_githubOwner/$_githubRepo/releases';
 
 class UpdateCheckResult {
   const UpdateCheckResult({
@@ -29,7 +31,6 @@ class UpdateCheckResult {
   final int? downloadSize;
   final String? sha256sumsUrl;
 }
-
 
 /// 判断 Release 资产名是否为校验和文件。
 /// 大小写不敏感，精确等于 'sha256sums.txt' 或 'sha256sums'。
@@ -63,74 +64,282 @@ bool isNewerVersion(String current, String latest) {
   return false;
 }
 
+/// 移动端发布产物的精确文件名：`fan-web-app-<完整tag>.apk`（契约 4.5 / 5.9）。
+String _appAssetName(String tag) => 'fan-web-app-$tag.apk';
+
+/// 标准正式版 tag：vX.Y.Z，每段十进制、0 或非 0 开头，且 ≤ 2147483647（5.9 第 2 条）。
+final RegExp _releaseTagPattern = RegExp(
+  r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$',
+);
+const int _maxTagSegment = 2147483647;
+
+/// 解析标准 tag 为三段数值；非标准返回 null。
+List<int>? _parseReleaseTag(String tag) {
+  final m = _releaseTagPattern.firstMatch(tag);
+  if (m == null) return null;
+  final parts = <int>[];
+  for (var g = 1; g <= 3; g++) {
+    final s = m.group(g)!;
+    // 位数超过上限位数必然越界，避免 int.parse 处理超长串。
+    if (s.length > 10) return null;
+    final n = int.parse(s);
+    if (n > _maxTagSegment) return null;
+    parts.add(n);
+  }
+  return parts;
+}
+
+int _compareTagParts(List<int> a, List<int> b) {
+  for (var k = 0; k < 3; k++) {
+    if (a[k] != b[k]) return a[k].compareTo(b[k]);
+  }
+  return 0;
+}
+
+class _ReleaseAsset {
+  const _ReleaseAsset(this.name, this.url, this.size);
+
+  final String name;
+  final String url;
+  final int size;
+}
+
+class _ParsedRelease {
+  const _ParsedRelease(
+    this.tagName,
+    this.draft,
+    this.prerelease,
+    this.body,
+    this.assets,
+  );
+
+  final String tagName;
+  final bool draft;
+  final bool prerelease;
+  final String? body;
+  final List<_ReleaseAsset> assets;
+
+  /// 跨页同 tag 去重时比较内容是否完全一致。
+  bool sameContentAs(_ParsedRelease o) {
+    if (tagName != o.tagName ||
+        draft != o.draft ||
+        prerelease != o.prerelease ||
+        body != o.body ||
+        assets.length != o.assets.length) {
+      return false;
+    }
+    for (var k = 0; k < assets.length; k++) {
+      final a = assets[k];
+      final b = o.assets[k];
+      if (a.name != b.name || a.url != b.url || a.size != b.size) return false;
+    }
+    return true;
+  }
+}
+
+/// 严格解析单个 GitHub Release 列表元素；任何字段缺失或类型不符都抛 FormatException。
+_ParsedRelease _parseRelease(Object? raw) {
+  if (raw is! Map) throw const FormatException('更新信息异常：Release 不是对象');
+  final tag = raw['tag_name'];
+  final draft = raw['draft'];
+  final prerelease = raw['prerelease'];
+  final body = raw['body'];
+  final assetsRaw = raw['assets'];
+  if (tag is! String ||
+      draft is! bool ||
+      prerelease is! bool ||
+      (body != null && body is! String) ||
+      assetsRaw is! List) {
+    throw const FormatException('更新信息异常：Release 结构错误');
+  }
+  final assets = <_ReleaseAsset>[];
+  for (final item in assetsRaw) {
+    if (item is! Map) throw const FormatException('更新信息异常：附件不是对象');
+    final name = item['name'];
+    final url = item['browser_download_url'];
+    final size = item['size'];
+    if (name is! String || url is! String || size is! int) {
+      throw const FormatException('更新信息异常：附件结构错误');
+    }
+    assets.add(_ReleaseAsset(name, url, size));
+  }
+  return _ParsedRelease(tag, draft, prerelease, body as String?, assets);
+}
+
 /// 从 GitHub Releases 列表元素中选出本端（Android APK）最高正式版（契约 4.5）；坏结构抛 FormatException。
-/// FW_STAGE0：契约骨架，尚未实现，由 FJ1 接管。
+///
+/// 规则（5.9）：排除 draft/prerelease、非标准 vX.Y.Z 标签和缺 `fan-web-app-<tag>.apk` 的 Release，
+/// 按三段数值取最高；较高 tag 只有服务端附件不会挡住较低的 APK 版本。
+/// 选中 Release 的目标附件重复、下载地址为空或非 HTTPS 抛 FormatException，绝不降级到另一 Release；
+/// 校验和只取同一条 Release（重复抛 FormatException，缺少时 sha256sumsUrl 为 null，由下载入口拒绝）。
+/// 同 tag 重复且内容相同去重，不同则要求重新检查。
+/// 无本端发布时返回 hasUpdate=false、latestVersion 与 releaseNotes 为空串、其余为 null。
 UpdateCheckResult selectAppRelease(
   String currentVersion,
   List<Object?> releases,
 ) {
-  throw UnimplementedError('FW_STAGE0: selectAppRelease 尚未实现');
+  // 先完整解析全部元素：结构错误整体失败，绝不使用部分结果。
+  final parsed = releases.map(_parseRelease).toList();
+  final byTag = <String, _ParsedRelease>{};
+  final tagParts = <String, List<int>>{};
+  for (final r in parsed) {
+    if (r.draft || r.prerelease) continue;
+    final parts = _parseReleaseTag(r.tagName);
+    if (parts == null) continue;
+    final seen = byTag[r.tagName];
+    if (seen != null) {
+      if (!seen.sameContentAs(r)) {
+        throw const FormatException('同一版本的 Release 信息不一致，请重新检查更新');
+      }
+      continue;
+    }
+    byTag[r.tagName] = r;
+    tagParts[r.tagName] = parts;
+  }
+
+  _ParsedRelease? best;
+  List<int>? bestParts;
+  for (final r in byTag.values) {
+    final target = _appAssetName(r.tagName);
+    if (!r.assets.any((a) => a.name == target)) continue;
+    final parts = tagParts[r.tagName]!;
+    if (bestParts == null || _compareTagParts(parts, bestParts) > 0) {
+      best = r;
+      bestParts = parts;
+    }
+  }
+  if (best == null) {
+    return UpdateCheckResult(
+      hasUpdate: false,
+      currentVersion: currentVersion,
+      latestVersion: '',
+      releaseNotes: '',
+    );
+  }
+
+  final bestTag = best.tagName;
+  final target = _appAssetName(bestTag);
+  final apks = best.assets.where((a) => a.name == target).toList();
+  if (apks.length != 1) {
+    throw FormatException('Release $bestTag 的安装包附件重复');
+  }
+  final apk = apks.single;
+  final apkUri = Uri.tryParse(apk.url);
+  if (apk.url.isEmpty ||
+      apkUri == null ||
+      apkUri.scheme != 'https' ||
+      apkUri.host.isEmpty) {
+    throw FormatException('Release $bestTag 的安装包下载地址无效');
+  }
+  // 查找同一条 Release 附带的校验和文件（对齐服务器端 findSHA256Asset 的匹配口径）。
+  final sums = best.assets.where((a) => isSha256SumsAssetName(a.name)).toList();
+  if (sums.length > 1) {
+    throw FormatException('Release $bestTag 的校验和附件重复');
+  }
+  // 服务器端与移动端共用同一个 Release 版本号；当前版本比较沿用 isNewerVersion
+  // （保留 dev、无 v 前缀和构建后缀规则）。已装同版或更新版本时不提示。
+  return UpdateCheckResult(
+    hasUpdate: isNewerVersion(currentVersion, bestTag),
+    currentVersion: currentVersion,
+    latestVersion: bestTag,
+    releaseNotes: best.body ?? '',
+    downloadUrl: apk.url,
+    downloadSize: apk.size,
+    sha256sumsUrl: sums.isEmpty ? null : sums.single.url,
+  );
+}
+
+const int _releasesPerPage = 100;
+const int _releasesMaxPages = 3;
+// 移动端整个列表检查的总预算（5.9 第 1 条）。
+const Duration _releasesBudget = Duration(seconds: 20);
+
+String _releasesPageUrl(int page) =>
+    '$_githubApi?per_page=$_releasesPerPage&page=$page';
+
+bool _hasNextLink(Headers headers) {
+  final links = headers['link'] ?? const <String>[];
+  for (final value in links) {
+    for (final part in value.split(',')) {
+      if (RegExp(r'''rel\s*=\s*"?next"?''').hasMatch(part)) return true;
+    }
+  }
+  return false;
 }
 
 /// 用注入的 dio 分页读取 Releases 列表并选择本端版本（契约 4.5）；借用 dio，不关闭。
-/// FW_STAGE0：契约骨架，尚未实现，由 FJ1 接管。
-Future<UpdateCheckResult> fetchAppReleases(String currentVersion, Dio dio) {
-  throw UnimplementedError('FW_STAGE0: fetchAppReleases 尚未实现');
+///
+/// 每页 100 条，短页停止，最多 3 页（最近 300 条）；整个操作 20s 总预算，超时取消请求。
+/// 取消、403/429、非 2xx、非数组、结构错误均作为检查失败抛出，绝不使用部分结果。
+/// 第三页满且 Link 仍有 next 时，有本端候选按窗口内最高版本处理；没有则抛
+/// FormatException 报检查范围不足，避免误报已是最新。
+Future<UpdateCheckResult> fetchAppReleases(
+  String currentVersion,
+  Dio dio,
+) async {
+  final cancelToken = CancelToken();
+  final budget = Timer(_releasesBudget, () {
+    cancelToken.cancel('检查更新超时');
+  });
+  try {
+    final all = <Object?>[];
+    var truncated = false;
+    for (var page = 1; page <= _releasesMaxPages; page++) {
+      final resp = await dio.get<String>(
+        _releasesPageUrl(page),
+        cancelToken: cancelToken,
+        options: Options(
+          headers: {
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'fan-web-app',
+          },
+          // 自行解码，非 JSON 由 jsonDecode 抛 FormatException。
+          responseType: ResponseType.plain,
+        ),
+      );
+      final status = resp.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        throw DioException.badResponse(
+          statusCode: status,
+          requestOptions: resp.requestOptions,
+          response: resp,
+        );
+      }
+      final decoded = jsonDecode(resp.data ?? '');
+      if (decoded is! List) {
+        throw const FormatException('更新信息异常：Releases 列表不是数组');
+      }
+      all.addAll(decoded);
+      if (decoded.length < _releasesPerPage) break;
+      if (page == _releasesMaxPages) truncated = _hasNextLink(resp.headers);
+    }
+    final result = selectAppRelease(currentVersion, all);
+    if (truncated && result.latestVersion.isEmpty) {
+      throw const FormatException('最近 300 条 Release 中未找到 Android 正式版，检查范围不足');
+    }
+    return result;
+  } finally {
+    budget.cancel();
+  }
 }
 
 Future<UpdateCheckResult> checkAppUpdate(String currentVersion) async {
-  final dio = Dio(BaseOptions(
-    connectTimeout: const Duration(seconds: 10),
-    // 服务器（或中间网络）连接建立后不返回响应时避免请求无限挂起，
-    // 与项目其他 HTTP 入口（ApiClient、checkHealth）的超时口径一致。
-    receiveTimeout: const Duration(seconds: 10),
-  ));
-  try {
-    final resp = await dio.get<dynamic>(
-      _githubApi,
-      options: Options(headers: {
-        'Accept': 'application/vnd.github+json',
-        'User-Agent': 'fan-web-app',
-      }),
-    );
-  final data = resp.data as Map<String, dynamic>;
-  final tagName = (data['tag_name'] as String?) ?? '';
-  final body = (data['body'] as String?) ?? '';
-  if (tagName.isEmpty) throw const FormatException('更新信息异常');
-  final hasNewerTag = isNewerVersion(currentVersion, tagName);
-  String? downloadUrl;
-  int? downloadSize;
-  String? sha256sumsUrl;
-  if (hasNewerTag) {
-    final assets = (data['assets'] as List?) ?? [];
-    for (final item in assets) {
-      if (item is! Map) continue;
-      final name = (item['name'] as String?) ?? '';
-      // 查找发布附带的校验和文件（对齐服务器端 findSHA256Asset 的匹配口径）。
-      if (sha256sumsUrl == null && isSha256SumsAssetName(name)) {
-        sha256sumsUrl = item['browser_download_url'] as String?;
-      }
-      if (name.startsWith('fan-web-app-') && name.endsWith('.apk')) {
-        downloadUrl = item['browser_download_url'] as String?;
-        final size = item['size'];
-        if (size is int) downloadSize = size;
-        if (size is num) downloadSize = size.toInt();
-      }
-    }
-  }
-  // 服务器端与移动端共用同一个 Release 版本号。
-  // 仅当本次发布附带 APK 时才视为移动端“有更新”，
-  // 纯服务器端发布不会在 App 内弹出更新提示。
-  final hasUpdate = hasNewerTag && downloadUrl != null;
-  return UpdateCheckResult(
-    hasUpdate: hasUpdate,
-    currentVersion: currentVersion,
-    latestVersion: tagName,
-    releaseNotes: body,
-    downloadUrl: downloadUrl,
-    downloadSize: downloadSize,
-    sha256sumsUrl: sha256sumsUrl,
+  final dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 10),
+      // 服务器（或中间网络）连接建立后不返回响应时避免请求无限挂起，
+      // 与项目其他 HTTP 入口（ApiClient、checkHealth）的超时口径一致。
+      receiveTimeout: const Duration(seconds: 10),
+    ),
   );
+  try {
+    final result = await fetchAppReleases(currentVersion, dio);
+    // 仅当存在附带 APK 的正式 Release 时才可能提示更新；
+    // 完全没有本端发布时报错，避免既有 UI 误报“已是最新版本”。
+    if (result.latestVersion.isEmpty) {
+      throw const FormatException('未找到 Android 正式版');
+    }
+    return result;
   } finally {
     // 一次性请求结束后关闭 Dio，避免连接/定时器资源泄漏积累。
     dio.close();
@@ -172,10 +381,12 @@ Future<String> downloadAndInstallApk(
   final dir = await getTemporaryDirectory();
   final filePath = '${dir.path}/fan-web-update.apk';
   // 大文件下载设置整体超时，避免慢网或卡死连接下更新界面永久挂起且无法取消。
-  final dio = Dio(BaseOptions(
-    connectTimeout: const Duration(seconds: 30),
-    receiveTimeout: const Duration(seconds: 60),
-  ));
+  final dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 30),
+      receiveTimeout: const Duration(seconds: 60),
+    ),
+  );
   try {
     await dio.download(
       url,
@@ -227,8 +438,7 @@ Future<void> _verifyDownloadIntegrity(
   if (expectedSize != null && expectedSize > 0) {
     final actualSize = await file.length();
     if (actualSize != expectedSize) {
-      failReason =
-          '文件大小不匹配（GitHub 声明 $expectedSize 字节，实际 $actualSize 字节）';
+      failReason = '文件大小不匹配（GitHub 声明 $expectedSize 字节，实际 $actualSize 字节）';
     }
   }
   if (failReason.isEmpty) {
@@ -260,11 +470,16 @@ Future<void> _verifyDownloadIntegrity(
 }
 
 /// 从 SHA256SUMS.txt 中查找本 APK 资产对应的 sha256。
-Future<String?> _lookupApkSha256(String sha256sumsUrl, String downloadUrl) async {
-  final dio = Dio(BaseOptions(
-    connectTimeout: const Duration(seconds: 10),
-    receiveTimeout: const Duration(seconds: 10),
-  ));
+Future<String?> _lookupApkSha256(
+  String sha256sumsUrl,
+  String downloadUrl,
+) async {
+  final dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 10),
+      receiveTimeout: const Duration(seconds: 10),
+    ),
+  );
   try {
     final resp = await dio.get<String>(
       sha256sumsUrl,
