@@ -2,12 +2,14 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,4 +313,338 @@ func TestReportProgressDoesNotRequireBangumiHTTP(t *testing.T) {
 		t.Fatalf("ReportProgress must succeed without Bangumi HTTP, code=%d body=%s", resp.Code, recorder.Body.String())
 	}
 	time.Sleep(150 * time.Millisecond)
+}
+
+// ---------------------------------------------------------------------------
+// FWG：绑定写库唤醒、条件解绑、入站错误映射与本地上报不等上游（第 5.4 节 T4）。
+// ---------------------------------------------------------------------------
+
+type fwgMeEnv struct {
+	router  *gin.Engine
+	jwt     string
+	user    *models.User
+	sync    *services.BangumiSync
+	episode *EpisodeHandler
+}
+
+// fwgSetupMe 组装 /me/bangumi 与 /progress 路由，上游行为由 upstream 决定。
+func fwgSetupMe(t *testing.T, upstream http.HandlerFunc) fwgMeEnv {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	if err := database.Init(filepath.Join(t.TempDir(), "fwg-me.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if database.DB != nil {
+			_ = database.DB.Close()
+		}
+	})
+	if err := database.InitAdmin("admin", "password"); err != nil {
+		t.Fatal(err)
+	}
+	user, err := database.GetUserByUsername("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(upstream)
+	t.Cleanup(server.Close)
+	bangumi := services.NewBangumiService()
+	bangumi.SetBaseURL(server.URL)
+	sync := services.NewBangumiSync(bangumi)
+	auth := services.NewAuthService("fwg-me-secret", time.Hour)
+	jwt, _, err := auth.IssueToken(*user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := NewBangumiMeHandler(bangumi, sync)
+	episode := NewEpisodeHandler(auth, services.NewScannerService(t.TempDir()))
+	episode.SetBangumiSync(sync)
+	router := gin.New()
+	api := router.Group("/api")
+	api.Use(middleware.JWTAuth(auth))
+	api.GET("/me/bangumi", me.Get)
+	api.PUT("/me/bangumi", me.Put)
+	api.DELETE("/me/bangumi", me.Delete)
+	api.POST("/me/bangumi/sync", me.Sync)
+	api.POST("/progress/:episode_id", episode.ReportProgress)
+	return fwgMeEnv{router: router, jwt: jwt, user: user, sync: sync, episode: episode}
+}
+
+func fwgSeedBound(t *testing.T, bangumiID, count int) []models.Episode {
+	t.Helper()
+	anime, err := database.CreateAnime(&models.Anime{Title: "FWG " + strconv.Itoa(bangumiID), BangumiID: bangumiID, EpCount: count})
+	if err != nil {
+		t.Fatal(err)
+	}
+	episodes := make([]models.Episode, count)
+	for i := range episodes {
+		episodes[i] = models.Episode{EpNumber: i + 1, FilePath: "fwg-" + strconv.Itoa(i+1) + ".mp4"}
+	}
+	if err := database.SyncEpisodes(anime.ID, episodes); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := database.ListEpisodesByAnimeID(anime.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listed
+}
+
+func fwgQueue(t *testing.T) []int64 {
+	t.Helper()
+	rows, err := database.DB.Query("SELECT id FROM bangumi_sync_outbox ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	ids := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func fwgMeOK(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v0/me" {
+		_, _ = w.Write([]byte(`{"id":1}`))
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func TestFWGReportProgressEnqueuesWithoutWaitingForUpstream(t *testing.T) {
+	release := make(chan struct{})
+	var hits atomic.Int32
+	env := fwgSetupMe(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-release // 上游全部挂起：GET/PATCH 永不返回直到测试结束
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	episodes := fwgSeedBound(t, 61, 1)
+	if err := database.BindAndSeed(env.user.ID, "pat-wait"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		env.sync.Run(ctx)
+		close(runDone)
+	}()
+	defer func() {
+		cancel()
+		close(release)
+		<-runDone
+	}()
+
+	body, _ := json.Marshal(map[string]any{"position": 30, "watched": true})
+	start := time.Now()
+	resp := doBangumiMe(t, env.router, env.jwt, http.MethodPost, "/api/progress/"+strconv.FormatInt(episodes[0].ID, 10), body)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("local report must not wait for upstream, took %v", elapsed)
+	}
+	if resp.Code != 0 || string(resp.Data) != "null" {
+		t.Fatalf("report code=%d data=%s", resp.Code, resp.Data)
+	}
+	if ids := fwgQueue(t); len(ids) != 1 {
+		t.Fatalf("report should enqueue atomically, queue=%v", ids)
+	}
+	progress, _ := database.GetProgress(env.user.ID, episodes[0].ID)
+	if !progress.Watched || progress.Position != 30 {
+		t.Fatalf("progress = %#v", progress)
+	}
+	// 后台确实被唤醒并在等待上游（说明请求处理与网络已解耦）。
+	deadline := time.Now().Add(5 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("background consumer should be woken")
+	}
+}
+
+func TestFWGReportProgressStorageFailureFailsWhole(t *testing.T) {
+	env := fwgSetupMe(t, fwgMeOK)
+	episodes := fwgSeedBound(t, 62, 1)
+	if err := database.BindAndSeed(env.user.ID, "pat"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.DB.Exec(`CREATE TRIGGER fwg_fail BEFORE INSERT ON bangumi_sync_outbox BEGIN SELECT RAISE(ABORT, 'fwg'); END`); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"position": 9, "watched": true})
+	resp := doBangumiMe(t, env.router, env.jwt, http.MethodPost, "/api/progress/"+strconv.FormatInt(episodes[0].ID, 10), body)
+	if resp.Code != 9999 {
+		t.Fatalf("storage failure should be 9999, got %d", resp.Code)
+	}
+	if progress, _ := database.GetProgress(env.user.ID, episodes[0].ID); progress.Watched || progress.Position != 0 {
+		t.Fatalf("progress must roll back, got %#v", progress)
+	}
+}
+
+// fwgDeletingBody 在 handler 读取请求体（已过存在性校验、尚未写进度）时删除剧集，
+// 真实复现“校验后被并发删除”的 FK 竞争窗口。
+type fwgDeletingBody struct {
+	episodeID int64
+	reader    *bytes.Reader
+	deleted   bool
+	t         *testing.T
+}
+
+func (b *fwgDeletingBody) Read(p []byte) (int, error) {
+	if !b.deleted {
+		b.deleted = true
+		if _, err := database.DB.Exec("DELETE FROM episodes WHERE id = ?", b.episodeID); err != nil {
+			b.t.Errorf("delete episode: %v", err)
+		}
+	}
+	return b.reader.Read(p)
+}
+
+func TestFWGReportProgressEpisodeDeletedRaceIsNotFound(t *testing.T) {
+	env := fwgSetupMe(t, fwgMeOK)
+	episodes := fwgSeedBound(t, 63, 1)
+	if err := database.BindAndSeed(env.user.ID, "pat"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"position": 9, "watched": true})
+	body := &fwgDeletingBody{episodeID: episodes[0].ID, reader: bytes.NewReader(raw), t: t}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/progress/"+strconv.FormatInt(episodes[0].ID, 10), body)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+env.jwt)
+	env.router.ServeHTTP(recorder, request)
+	var resp bangumiMeAPI
+	if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode %s: %v", recorder.Body.String(), err)
+	}
+	if !body.deleted {
+		t.Fatal("race window was not exercised")
+	}
+	if resp.Code != 1002 {
+		t.Fatalf("FK delete race should map to 1002, got %d message=%q", resp.Code, resp.Message)
+	}
+	if ids := fwgQueue(t); len(ids) != 0 {
+		t.Fatalf("failed save must not leave a task, got %v", ids)
+	}
+}
+
+func TestFWGBangumiMePutRebuildsQueueAndRollsBack(t *testing.T) {
+	env := fwgSetupMe(t, fwgMeOK)
+	episodes := fwgSeedBound(t, 64, 2)
+	for _, ep := range episodes {
+		if err := database.UpsertProgress(env.user.ID, ep.ID, 5, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body, _ := json.Marshal(map[string]string{"access_token": "same-pat-1234"})
+	if resp := doBangumiMe(t, env.router, env.jwt, http.MethodPut, "/api/me/bangumi", body); resp.Code != 0 {
+		t.Fatalf("PUT code=%d", resp.Code)
+	}
+	first := fwgQueue(t)
+	if len(first) != 2 {
+		t.Fatalf("PUT should seed watched tasks, got %v", first)
+	}
+	if resp := doBangumiMe(t, env.router, env.jwt, http.MethodPut, "/api/me/bangumi", body); resp.Code != 0 {
+		t.Fatalf("second PUT code=%d", resp.Code)
+	}
+	second := fwgQueue(t)
+	if len(second) != 2 || second[0] <= first[1] {
+		t.Fatalf("same PAT should rebuild queue IDs, first=%v second=%v", first, second)
+	}
+
+	if _, err := database.DB.Exec(`CREATE TRIGGER fwg_fail BEFORE INSERT ON bangumi_sync_outbox BEGIN SELECT RAISE(ABORT, 'fwg'); END`); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := json.Marshal(map[string]string{"access_token": "next-pat-5678"})
+	if resp := doBangumiMe(t, env.router, env.jwt, http.MethodPut, "/api/me/bangumi", next); resp.Code != 9999 {
+		t.Fatalf("bind transaction failure should be 9999, got %d", resp.Code)
+	}
+	token, ok, _ := database.GetBangumiToken(env.user.ID)
+	if !ok || token != "same-pat-1234" {
+		t.Fatalf("failed bind must keep old binding, token=%q", token)
+	}
+	if after := fwgQueue(t); len(after) != 2 || after[0] != second[0] {
+		t.Fatalf("failed bind must keep old queue, before=%v after=%v", second, after)
+	}
+}
+
+func TestFWGBangumiMeDeleteIsConditional(t *testing.T) {
+	env := fwgSetupMe(t, fwgMeOK)
+	episodes := fwgSeedBound(t, 65, 1)
+	// 无绑定：幂等成功，并清无主遗留行。
+	if err := database.EnqueueBangumiOutbox(env.user.ID, episodes[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	resp := doBangumiMe(t, env.router, env.jwt, http.MethodDelete, "/api/me/bangumi", nil)
+	if resp.Code != 0 || string(resp.Data) != `{"linked":false}` {
+		t.Fatalf("unbound DELETE code=%d data=%s", resp.Code, resp.Data)
+	}
+	if ids := fwgQueue(t); len(ids) != 0 {
+		t.Fatalf("orphan rows should be cleared, got %v", ids)
+	}
+
+	// 条件解绑未命中且仍绑定着非空 PAT：报 9999，不当作解绑成功。
+	if err := database.BindAndSeed(env.user.ID, "pat-keep"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.DB.Exec(`CREATE TRIGGER fwg_keep BEFORE DELETE ON user_bangumi_tokens BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	resp = doBangumiMe(t, env.router, env.jwt, http.MethodDelete, "/api/me/bangumi", nil)
+	if resp.Code != 9999 || resp.Message != services.ErrBindingChanged.Error() {
+		t.Fatalf("mismatched unbind should be 9999 binding-changed, got code=%d message=%q", resp.Code, resp.Message)
+	}
+	if _, ok, _ := database.GetBangumiToken(env.user.ID); !ok {
+		t.Fatal("binding must remain")
+	}
+	if _, err := database.DB.Exec("DROP TRIGGER fwg_keep"); err != nil {
+		t.Fatal(err)
+	}
+	resp = doBangumiMe(t, env.router, env.jwt, http.MethodDelete, "/api/me/bangumi", nil)
+	if resp.Code != 0 {
+		t.Fatalf("matched DELETE code=%d", resp.Code)
+	}
+	if _, ok, _ := database.GetBangumiToken(env.user.ID); ok {
+		t.Fatal("matched DELETE should unbind")
+	}
+}
+
+func TestFWGBangumiMeSyncMapsBindingChangedAndUnauthorized(t *testing.T) {
+	var mode atomic.Int32 // 0: 旧 401 前已换绑；1: 同一绑定 401
+	var userID int64
+	env := fwgSetupMe(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0/me" {
+			if mode.Load() == 0 {
+				if err := database.BindAndSeed(userID, "new-pat"); err != nil {
+					t.Errorf("rebind: %v", err)
+				}
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	userID = env.user.ID
+	if err := database.BindAndSeed(userID, "old-pat"); err != nil {
+		t.Fatal(err)
+	}
+	resp := doBangumiMe(t, env.router, env.jwt, http.MethodPost, "/api/me/bangumi/sync", nil)
+	if resp.Code != 9999 || resp.Message != services.ErrBindingChanged.Error() {
+		t.Fatalf("binding changed should be 9999 + reread hint, got code=%d message=%q", resp.Code, resp.Message)
+	}
+	if token, ok, _ := database.GetBangumiToken(userID); !ok || token != "new-pat" {
+		t.Fatalf("new binding must survive old 401, token=%q", token)
+	}
+	mode.Store(1)
+	resp = doBangumiMe(t, env.router, env.jwt, http.MethodPost, "/api/me/bangumi/sync", nil)
+	if resp.Code != 1001 || resp.Message != "Bangumi 令牌无效" {
+		t.Fatalf("same-binding 401 keeps 1001 mapping, got code=%d message=%q", resp.Code, resp.Message)
+	}
+	if _, ok, _ := database.GetBangumiToken(userID); ok {
+		t.Fatal("same-binding 401 should unbind")
+	}
 }
