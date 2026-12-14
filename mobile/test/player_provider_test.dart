@@ -4075,8 +4075,81 @@ Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)> _r22dCross(
   );
 }
 
+/// R22D-P1_1：首播从 200 起播到 [held] 退出（暂存 [held]），立即重开同集；旧请求先返回
+/// [old]（补写 [held] 并上报确认），新请求随后返回低于 [held] 的陈旧远端 [newRemote]。
+/// 返回新会话实际起播位置（秒）。
+Future<(_RouteHarness, _ScriptedProgressApi, int)> _r22dStaleLowerNew(
+  WidgetTester tester, {
+  required int held,
+  required _R22dOld old,
+  required int newRemote,
+}) async {
+  final (harness, progress, _) = await _r22bPendingStart(tester);
+  final firstGate = progress.progressGate!;
+  final natives = harness.natives;
+  natives.players.single.setPosition(Duration(seconds: held));
+  await _settleIo(tester, 2);
+  await tester.tap(find.byTooltip('退出播放器'));
+  await _settleIo(tester, 60);
+  expect(find.byType(PlayerScreen), findsNothing);
+  expect(_outboxRecords(natives), isEmpty);
+  expect(_resumeRecords(natives).single['position'], 200);
+
+  final secondGate = Completer<void>();
+  progress.progressGate = secondGate;
+  await tester.tap(find.byKey(const Key('open-player')));
+  await _settleIo(tester, 5);
+  expect(natives.players, hasLength(2));
+  expect(progress.getCount, 2);
+
+  _r22dApplyOld(progress, old);
+  firstGate.complete();
+  await _settleIo(tester, 10);
+  // 旧会话补写的 held 已上报并确认。
+  expect(_r22cReportedPositions(progress).toList(), [held]);
+
+  progress.progressError = null;
+  progress.remotePositions[100] = newRemote;
+  secondGate.complete();
+  await _settleIo(tester, 30);
+  final player = natives.players.last;
+  final start = player.opened.single.start?.inSeconds ?? 0;
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(Duration(seconds: start));
+  await _settleIo(tester);
+  expect(
+    harness.stateOf(_routeConfig(100, episodeNumber: 1)).isRestoring,
+    isFalse,
+  );
+  return (harness, progress, start);
+}
+
 void _r22dTests() {
   group('R22D-P1_1 重开同集两次远端查询交叉返回', () {
+    for (final c in [
+      (held: 203, old: _R22dOld.fail, newRemote: 200),
+      (held: 1000, old: _R22dOld.fail, newRemote: 200),
+      (held: 203, old: _R22dOld.lower100, newRemote: 150),
+    ]) {
+      testWidgets(
+        'R22D-P1_1 旧请求先返回 ${c.old.name}、补写 ${c.held} 已上报，新请求返回更低的 ${c.newRemote}：本地 ${c.held} 胜出，不回滚不重新上报',
+        (tester) async {
+          final (harness, progress, start) = await _r22dStaleLowerNew(
+            tester,
+            held: c.held,
+            old: c.old,
+            newRemote: c.newRemote,
+          );
+          expect(_r22cReportedPositions(progress).toList(), [c.held]);
+          expect(_outboxRecords(harness.natives), isEmpty);
+          expect(_resumeRecords(harness.natives).single['position'], c.held);
+          expect(start, c.held);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+    }
+
     for (final oldFirst in [true, false]) {
       for (final old in _R22dOld.values) {
         final order = oldFirst ? '旧请求先返回' : '新请求先返回';

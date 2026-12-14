@@ -295,8 +295,9 @@ class ProgressOutbox {
   ///
   /// [tolerateOlderWrites]（调用方快照无 pending 时）：快照后的版本变化若全部来自次序早于
   /// [requestOrder] 的写入（如旧会话迟到补写及其确认、旧查询写缓存），视为本查询更新，
-  /// 不因此失效：丢弃这些较早写入留下的 pending 并写入远端；当前会话在查询发起后的新写
-  /// （次序更晚）或不带次序的变动仍使 CAS 失败。
+  /// 不因此失效：远端位置不低于这些写入的当前结果（pending 优先，否则确认缓存）时，丢弃
+  /// 其 pending 并写入远端（已上报时再以本查询次序写 pending 重新上报）；远端更低则拒绝，
+  /// 本地胜出。当前会话在查询发起后的新写（次序更晚）或不带次序的变动仍使 CAS 失败。
   Future<bool> acceptRemote(
     SessionStamp owner,
     EpisodeProgress progress,
@@ -327,6 +328,15 @@ class ProgressOutbox {
               _sendingKeys.contains(key));
       try {
         final pending = _readStore(_storageKey);
+        if (changed) {
+          // 容忍分支只接受不低于较早写入当前结果（pending 优先，否则确认缓存）的远端位置：
+          // 远端更低时按原规则拒绝（本地胜出），不回滚缓存、不重新上报；相等时接受。
+          final local =
+              pending[key]?.position ?? _readStore(_resumeKey)[key]?.position;
+          if (local != null && progress.position < local) {
+            return false;
+          }
+        }
         if (pending.containsKey(key)) {
           if (!changed) {
             return false;
