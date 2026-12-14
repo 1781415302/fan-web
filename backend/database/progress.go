@@ -104,13 +104,49 @@ func scanProgress(row scanner, progress *models.WatchProgress) error {
 	return nil
 }
 
-// ListContinueWatching 返回有进度的番剧，按该番 max(wp.updated_at) 降序。
-// 每番用 PickContinueEpisode 选继续播放的集；全看完（nil）则跳过。
-// limit 夹紧为 1..50，非法默认 20。
+// continueWatchingSQL 继续观看单次聚合查询（契约 4.3 / §5.3），与 PickContinueEpisode 同规则：
+//   - 对 episodes 按当前用户 LEFT JOIN watch_progress，用户条件放 ON，保留无记录的集；
+//   - 按 anime_id 分组，HAVING 本用户至少一条记录；MAX(updated_at) 取全部集（含已看）；
+//   - 先取未看且 position>0 的最小集号，缺省取含无记录在内未看的最小集号，无候选（全看完）的番过滤掉；
+//   - 过滤后再按活跃时间降序、anime_id 降序截断 LIMIT，所以全看完的番不占配额；
+//   - 回连目标集（episodes(anime_id, ep_number) 唯一）、番剧及当前用户在目标集上的进度，外层同序。
 //
-// SQL 不下推 LIMIT：全看完但仍有 watch_progress 的番同样会占用配额，
-// 若在 SQL 里先截断，最近 N 部都看完、更早还有在看的就会返回空列表。
-// 因此先按活跃度取全量候选，在 Go 里过滤掉全看完的，凑满 limit 才停止。
+// 参数依次为 user_id（聚合）、limit、user_id（回连目标集进度）。
+const continueWatchingSQL = `
+	WITH activity AS (
+		SELECT e.anime_id AS anime_id,
+			MAX(wp.updated_at) AS last_updated,
+			MIN(CASE WHEN wp.id IS NOT NULL AND wp.watched = 0 AND wp.position > 0 THEN e.ep_number END) AS resume_ep,
+			MIN(CASE WHEN wp.id IS NULL OR wp.watched = 0 THEN e.ep_number END) AS unwatched_ep
+		FROM episodes e
+		LEFT JOIN watch_progress wp ON wp.episode_id = e.id AND wp.user_id = ?
+		GROUP BY e.anime_id
+		HAVING COUNT(wp.id) > 0
+	),
+	picked AS (
+		SELECT anime_id, last_updated, COALESCE(resume_ep, unwatched_ep) AS target_ep
+		FROM activity
+		WHERE COALESCE(resume_ep, unwatched_ep) IS NOT NULL
+		ORDER BY last_updated DESC, anime_id DESC
+		LIMIT ?
+	)
+	SELECT a.id, a.title, a.title_cn, a.bangumi_id, a.cover, a.summary, a.ep_count, a.file_path, a.created_at,
+		e.id, e.anime_id, e.ep_number, e.title, e.file_path, e.duration,
+		COALESCE(wp.position, 0), COALESCE(wp.watched, 0),
+		p.last_updated
+	FROM picked p
+	JOIN animes a ON a.id = p.anime_id
+	JOIN episodes e ON e.anime_id = p.anime_id AND e.ep_number = p.target_ep
+	LEFT JOIN watch_progress wp ON wp.episode_id = e.id AND wp.user_id = ?
+	ORDER BY p.last_updated DESC, p.anime_id DESC
+`
+
+// ListContinueWatching 返回有进度的番剧，按该番 max(wp.updated_at) 降序（平局 anime_id 降序）。
+// 每番按 PickContinueEpisode 同规则选继续播放的集；全看完或无本用户进度的番跳过。
+// limit 夹紧为 1..50，非法默认 20；无结果返回空切片。
+//
+// 由 SQLite 一次聚合选完（continueWatchingSQL），不再逐番查询剧集与进度。
+// LIMIT 在过滤掉全看完的番之后才截断，最近 N 部都看完、更早还有在看的仍能返回。
 func ListContinueWatching(userID int64, limit int) ([]models.ContinueItem, error) {
 	if limit < 1 {
 		limit = 20
@@ -118,82 +154,39 @@ func ListContinueWatching(userID int64, limit int) ([]models.ContinueItem, error
 		limit = 50
 	}
 
-	rows, err := DB.Query(`
-		SELECT a.id, a.title, a.title_cn, a.bangumi_id, a.cover, a.summary, a.ep_count, a.file_path, a.created_at,
-			MAX(wp.updated_at)
-		FROM animes a
-		JOIN episodes e ON e.anime_id = a.id
-		JOIN watch_progress wp ON wp.episode_id = e.id
-		WHERE wp.user_id = ?
-		GROUP BY a.id
-		ORDER BY MAX(wp.updated_at) DESC, a.id DESC
-	`, userID)
+	rows, err := DB.Query(continueWatchingSQL, userID, limit, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	type animeActivity struct {
-		anime     models.Anime
-		updatedAt time.Time
-	}
-	activities := make([]animeActivity, 0)
+	items := make([]models.ContinueItem, 0)
 	for rows.Next() {
-		var item animeActivity
+		var item models.ContinueItem
+		var watched int
 		var raw sql.NullString
 		if err := rows.Scan(
-			&item.anime.ID, &item.anime.Title, &item.anime.TitleCn, &item.anime.BangumiID,
-			&item.anime.Cover, &item.anime.Summary, &item.anime.EpCount, &item.anime.FilePath, &item.anime.CreatedAt,
+			&item.Anime.ID, &item.Anime.Title, &item.Anime.TitleCn, &item.Anime.BangumiID,
+			&item.Anime.Cover, &item.Anime.Summary, &item.Anime.EpCount, &item.Anime.FilePath, &item.Anime.CreatedAt,
+			&item.Episode.ID, &item.Episode.AnimeID, &item.Episode.EpNumber, &item.Episode.Title,
+			&item.Episode.FilePath, &item.Episode.Duration,
+			&item.Position, &watched,
 			&raw,
 		); err != nil {
 			return nil, err
 		}
+		item.Watched = watched != 0
 		if raw.Valid {
 			parsed, err := parseSQLiteDateTime(raw.String)
 			if err != nil {
 				return nil, err
 			}
-			item.updatedAt = parsed
+			item.UpdatedAt = parsed
 		}
-		activities = append(activities, item)
+		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-
-	items := make([]models.ContinueItem, 0)
-	for _, activity := range activities {
-		if len(items) >= limit {
-			break
-		}
-		episodes, err := ListEpisodesByAnimeID(activity.anime.ID)
-		if err != nil {
-			return nil, err
-		}
-		progressList, err := ListProgressByAnime(userID, activity.anime.ID)
-		if err != nil {
-			return nil, err
-		}
-		picked := PickContinueEpisode(episodes, progressList)
-		if picked == nil {
-			continue
-		}
-		position := 0
-		watched := false
-		for _, progress := range progressList {
-			if progress.EpisodeID == picked.ID {
-				position = progress.Position
-				watched = progress.Watched
-				break
-			}
-		}
-		items = append(items, models.ContinueItem{
-			Anime:     activity.anime,
-			Episode:   *picked,
-			Position:  position,
-			Watched:   watched,
-			UpdatedAt: activity.updatedAt,
-		})
 	}
 	return items, nil
 }
