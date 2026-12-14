@@ -27,6 +27,9 @@ const (
 // 入站返回 9999 并提示重新读取绑定（契约 4.4）。
 var ErrBindingChanged = errors.New("Bangumi 绑定已变更，请重新读取绑定状态")
 
+// errSyncTasksStale 多请求上游函数的请求间复核发现绑定、队列行或映射已全部失效，中止旧身份后续请求。
+var errSyncTasksStale = errors.New("同步任务已失效，停止后续上游请求")
+
 type BangumiSync struct {
 	bangumi  *BangumiService
 	interval time.Duration
@@ -431,8 +434,12 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		s.stopIfBindingChanged(state, key.userID)
 		return
 	}
-	bgmEpisodes, err := s.bangumi.ListSubjectEpisodes(token, key.bangumiID)
+	bgmEpisodes, err := s.bangumi.listSubjectEpisodes(token, key.bangumiID, syncTaskGuard(key.userID, token, group.tasks))
 	if err != nil {
+		if errors.Is(err, errSyncTasksStale) {
+			s.stopIfBindingChanged(state, key.userID)
+			return
+		}
 		s.handleGroupError(round, state, key, err, groupMax)
 		return
 	}
@@ -476,7 +483,11 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		s.stopIfBindingChanged(state, key.userID)
 		return
 	}
-	if err := s.bangumi.EnsureCollection(token, key.bangumiID); err != nil {
+	if err := s.bangumi.ensureCollection(token, key.bangumiID, syncTaskGuard(key.userID, token, current)); err != nil {
+		if errors.Is(err, errSyncTasksStale) {
+			s.stopIfBindingChanged(state, key.userID)
+			return
+		}
 		s.handleGroupError(round, state, key, err, groupMax)
 		return
 	}
@@ -549,6 +560,21 @@ func (s *BangumiSync) stopIfBindingChanged(state *fwgUserState, userID int64) bo
 		return true
 	}
 	return false
+}
+
+// syncTaskGuard 出站多请求函数（剧集分页、收藏 GET→POST）每次实际发请求前复核：
+// 绑定、队列行与映射全部失效返回 errSyncTasksStale（按绑定变更/任务失效处理，不计失败退避）。
+func syncTaskGuard(userID int64, token string, tasks []database.SyncTask) bangumiRequestGuard {
+	return func() error {
+		live, err := database.CurrentSyncTasks(userID, token, tasks)
+		if err != nil {
+			return err
+		}
+		if len(live) == 0 {
+			return errSyncTasksStale
+		}
+		return nil
+	}
 }
 
 // fwgChunkByChapter 按去重后的章节 ID 每 20 个切块；同章节的多行任务落在同一块。
@@ -859,7 +885,17 @@ func (s *BangumiSync) inboundUnauthorized(userID int64, token string) error {
 }
 
 func (s *BangumiSync) syncAnimeInbound(userID int64, token string, anime models.Anime) (int, error) {
-	collections, err := s.bangumi.ListEpisodeCollection(token, anime.BangumiID)
+	// 收藏分页每次请求前复核绑定：解绑/换绑后旧 PAT 不再发出后续请求，返回 ErrBindingChanged。
+	collections, err := s.bangumi.listEpisodeCollection(token, anime.BangumiID, func() error {
+		current, linked, err := database.GetBangumiToken(userID)
+		if err != nil {
+			return err
+		}
+		if !linked || current != token {
+			return ErrBindingChanged
+		}
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, ErrBangumiNotFound) {
 			return 0, nil

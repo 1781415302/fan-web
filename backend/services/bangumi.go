@@ -253,7 +253,25 @@ func (s *BangumiService) GetMe(token string) error {
 	return s.doAuthRequest(http.MethodGet, "/v0/me", token, nil, &struct{}{})
 }
 
+// bangumiRequestGuard 多请求上游函数在实际发出每个请求前调用；返回非 nil 即中止且不发该请求。
+// 同步层用它在请求之间复核绑定归属（及队列行/映射），解绑或换绑后旧身份未发出的请求不再发送。
+type bangumiRequestGuard func() error
+
+// guardedAuthRequest 先执行复核钩子（nil 表示不复核），通过后再发起认证请求。
+func (s *BangumiService) guardedAuthRequest(guard bangumiRequestGuard, method, path, token string, body any, target interface{}) error {
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
+	return s.doAuthRequest(method, path, token, body, target)
+}
+
 func (s *BangumiService) ListSubjectEpisodes(token string, subjectID int) ([]BangumiEpisode, error) {
+	return s.listSubjectEpisodes(token, subjectID, nil)
+}
+
+func (s *BangumiService) listSubjectEpisodes(token string, subjectID int, guard bangumiRequestGuard) ([]BangumiEpisode, error) {
 	all := make([]BangumiEpisode, 0)
 	offset := 0
 	fullToCap := true
@@ -261,7 +279,7 @@ func (s *BangumiService) ListSubjectEpisodes(token string, subjectID int) ([]Ban
 		path := fmt.Sprintf("/v0/episodes?subject_id=%d&type=0&limit=%d&offset=%d",
 			subjectID, subjectEpisodePageLimit, offset)
 		var page bgmEpisodePage
-		if err := s.doAuthRequest(http.MethodGet, path, token, nil, &page); err != nil {
+		if err := s.guardedAuthRequest(guard, http.MethodGet, path, token, nil, &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page.Data...)
@@ -306,15 +324,19 @@ func (s *BangumiService) ListPublicSubjectEpisodes(subjectID int) ([]BangumiEpis
 }
 
 func (s *BangumiService) EnsureCollection(token string, subjectID int) error {
+	return s.ensureCollection(token, subjectID, nil)
+}
+
+func (s *BangumiService) ensureCollection(token string, subjectID int, guard bangumiRequestGuard) error {
 	path := fmt.Sprintf("/v0/users/-/collections/%d", subjectID)
-	err := s.doAuthRequest(http.MethodGet, path, token, nil, &struct{}{})
+	err := s.guardedAuthRequest(guard, http.MethodGet, path, token, nil, &struct{}{})
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, ErrBangumiNotFound) {
 		return err
 	}
-	postErr := s.doAuthRequest(http.MethodPost, path, token, map[string]int{"type": 3}, nil)
+	postErr := s.guardedAuthRequest(guard, http.MethodPost, path, token, map[string]int{"type": 3}, nil)
 	if postErr == nil || errors.Is(postErr, ErrBangumiBadRequest) {
 		return nil
 	}
@@ -331,6 +353,10 @@ func (s *BangumiService) PatchEpisodeCollection(token string, subjectID int, epi
 }
 
 func (s *BangumiService) ListEpisodeCollection(token string, subjectID int) ([]BangumiEpisodeCollection, error) {
+	return s.listEpisodeCollection(token, subjectID, nil)
+}
+
+func (s *BangumiService) listEpisodeCollection(token string, subjectID int, guard bangumiRequestGuard) ([]BangumiEpisodeCollection, error) {
 	all := make([]BangumiEpisodeCollection, 0)
 	offset := 0
 	fullToCap := true
@@ -338,7 +364,7 @@ func (s *BangumiService) ListEpisodeCollection(token string, subjectID int) ([]B
 		path := fmt.Sprintf("/v0/users/-/collections/%d/episodes?episode_type=0&limit=%d&offset=%d",
 			subjectID, episodeCollectionPageLimit, offset)
 		var page bgmEpisodeCollectionPage
-		if err := s.doAuthRequest(http.MethodGet, path, token, nil, &page); err != nil {
+		if err := s.guardedAuthRequest(guard, http.MethodGet, path, token, nil, &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page.Data...)
