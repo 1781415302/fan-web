@@ -25,7 +25,8 @@ const (
 // AssistMatch POST /api/library/assist-match：外部工具（Hermes）下载完成后的辅助匹配入库。
 // 协议统一原则：匹配业务结论（committed/matched/review_required/no_match）一律 utils.Success +
 // AssistMatchResponse；仅参数非法（1001）、引擎不支持、跨目录绑定、他番/多番认领或 CAS 冲突、
-// 上游故障走 confirmFail。建番/写剧集全部复用 commitInboxFiles（confirmLock + prepareScanV2 + commitScanV2）。
+// 上游故障走 confirmFail。建番/写剧集全部复用 commitInboxFiles（confirmLock + planInbox + commitScanV2）；
+// 两条匹配路径的预览（auto_commit=false）同样经 planInbox 做可提交性检查，零业务写。
 func (h *AnimeHandler) AssistMatch(c *gin.Context) {
 	var request models.AssistMatchRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -128,19 +129,19 @@ func (h *AnimeHandler) AssistMatch(c *gin.Context) {
 	// 第 2 步：分流解析目标 BangumiID。
 	if request.BangumiID > 0 {
 		if !autoCommit {
+			// 目标明确先判目录：已绑定另一目录 → 9999 dir_mismatch。
+			existingTarget, fail := h.assistPreviewTarget(request.BangumiID, normDir)
+			if fail != nil {
+				confirmFail(c, fail.code, fail.reason, fail.message, fail.fileNames)
+				return
+			}
 			result, err := h.scanner.PreviewAssistByBangumiID(c.Request.Context(), normDir, targets, request.BangumiID, request.EpisodeOffset)
 			if err != nil {
 				assistServiceFail(c, err)
 				return
 			}
-			if result.Decision.Code == matching.Accepted {
-				utils.Success(c, models.AssistMatchResponse{
-					Status:    assistStatusMatched,
-					Candidate: result.Candidate,
-					Bindings:  result.Bindings,
-					FilePath:  normDir,
-					FileNames: targets,
-				})
+			if result.Decision.Code == matching.Accepted && result.Subject != nil {
+				h.assistPreviewPlan(c, existingTarget, result, normDir, targets, request.EpisodeOffset)
 				return
 			}
 			utils.Success(c, models.AssistMatchResponse{
@@ -173,13 +174,12 @@ func (h *AnimeHandler) AssistMatch(c *gin.Context) {
 			return
 		}
 		if !autoCommit {
-			utils.Success(c, models.AssistMatchResponse{
-				Status:    assistStatusMatched,
-				Candidate: result.Candidate,
-				Bindings:  result.Bindings,
-				FilePath:  normDir,
-				FileNames: targets,
-			})
+			existingTarget, fail := h.assistPreviewTarget(result.Subject.ID, normDir)
+			if fail != nil {
+				confirmFail(c, fail.code, fail.reason, fail.message, fail.fileNames)
+				return
+			}
+			h.assistPreviewPlan(c, existingTarget, result, normDir, targets, request.EpisodeOffset)
 			return
 		}
 		// 提交沿用本次预览的章节绑定（含季锚点映射），避免受信任重解释丢失锚点而与预览结论不一致。
@@ -221,12 +221,13 @@ func (h *AnimeHandler) AssistMatch(c *gin.Context) {
 	})
 }
 
-// assistCommit 第 3 步：经共用 commitInboxFiles（受信任目标）原子入库。
+// assistCommit 第 3 步：经共用 commitInboxFiles（受信任目标、限定导入）原子入库。
 // 章节不可解释（review_required）或文件未能全部归入（no_match）属于匹配业务结论：
 // commitInboxFiles 已先回滚本请求新建的空番剧，再以 utils.Success 返回；其余失败走 confirmFail。
 // bindings 非空时为同一次请求预览得出的章节绑定（title_hint 路径），提交直接沿用；nil 时按目标章节受信任解释。
 func (h *AnimeHandler) assistCommit(c *gin.Context, bangumiID int, normDir string, fileNames []string, episodeOffset int, bindings []matching.EpisodeBinding) {
 	result, fail := h.commitInboxFiles(inboxCommitRequest{
+		Context:         c.Request.Context(),
 		BangumiID:       bangumiID,
 		Dir:             normDir,
 		FileNames:       fileNames,
@@ -235,24 +236,7 @@ func (h *AnimeHandler) assistCommit(c *gin.Context, bangumiID int, normDir strin
 		TrustedBindings: bindings,
 	})
 	if fail != nil {
-		switch fail.reason {
-		case confirmReasonReviewRequired:
-			utils.Success(c, models.AssistMatchResponse{
-				Status:    assistStatusReviewRequired,
-				Reason:    fail.message,
-				FilePath:  normDir,
-				FileNames: fileNames,
-			})
-		case confirmReasonNoMatch:
-			utils.Success(c, models.AssistMatchResponse{
-				Status:    assistStatusNoMatch,
-				Reason:    fail.message,
-				FilePath:  normDir,
-				FileNames: fail.fileNames,
-			})
-		default:
-			confirmFail(c, fail.code, fail.reason, fail.message, fail.fileNames)
-		}
+		assistRespondFail(c, normDir, fileNames, fail)
 		return
 	}
 	utils.Success(c, models.AssistMatchResponse{
@@ -263,6 +247,91 @@ func (h *AnimeHandler) assistCommit(c *gin.Context, bangumiID int, normDir strin
 		Episodes:  result.episodes,
 		FilePath:  normDir,
 		FileNames: fileNames,
+	})
+}
+
+// assistRespondFail 预览与提交共用的失败分流：review_required / no_match 转业务成功（code=0），
+// 其余（dir_mismatch、conflict、upstream、invalid）走 confirmFail。
+func assistRespondFail(c *gin.Context, normDir string, fileNames []string, fail *inboxCommitError) {
+	switch fail.reason {
+	case confirmReasonReviewRequired:
+		utils.Success(c, models.AssistMatchResponse{
+			Status:    assistStatusReviewRequired,
+			Reason:    fail.message,
+			FilePath:  normDir,
+			FileNames: fileNames,
+		})
+	case confirmReasonNoMatch:
+		utils.Success(c, models.AssistMatchResponse{
+			Status:    assistStatusNoMatch,
+			Reason:    fail.message,
+			FilePath:  normDir,
+			FileNames: fail.fileNames,
+		})
+	default:
+		confirmFail(c, fail.code, fail.reason, fail.message, fail.fileNames)
+	}
+}
+
+// assistPreviewTarget 预览前按 bangumi_id 重查目标：已绑定另一目录 → dir_mismatch；返回同目录既有番剧或 nil（新目标）。只读。
+func (h *AnimeHandler) assistPreviewTarget(bangumiID int, normDir string) (*models.Anime, *inboxCommitError) {
+	existing, err := database.GetAnimeByBangumiID(bangumiID)
+	if err != nil {
+		log.Printf("[Assist] 预览查询番剧 %d 失败: %v", bangumiID, err)
+		return nil, &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonUpstream, message: "查询已有番剧失败"}
+	}
+	if existing != nil && services.NormalizeRelDir(existing.FilePath) != normDir {
+		return nil, &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonDirMismatch, message: animeDirMismatchMessage}
+	}
+	return existing, nil
+}
+
+// assistPreviewPlan 预览的可提交性检查：与提交共用 planInbox（限定导入 + 全批验证 + 错误映射），零业务写。
+// 现有番按 DB 元数据；新目标从 Subject 与目录构造 ID=0 的虚拟番剧。传入预览原始章节绑定，
+// 响应 bindings 只取最终计划中本次目标文件，绝不混入旧集。
+func (h *AnimeHandler) assistPreviewPlan(c *gin.Context, existing *models.Anime, result services.AssistHintResult, normDir string, targets []string, episodeOffset int) {
+	anime := existing
+	if anime == nil {
+		sub := result.Subject
+		anime = &models.Anime{
+			Title: sub.Name, TitleCn: sub.NameCn, BangumiID: sub.ID,
+			Cover: sub.Cover, Summary: sub.Summary, EpCount: sub.EpisodeCount, FilePath: normDir,
+		}
+	}
+	plan, fail := h.planInbox(inboxCommitRequest{
+		Context:         c.Request.Context(),
+		BangumiID:       anime.BangumiID,
+		Dir:             normDir,
+		FileNames:       targets,
+		EpisodeOffset:   episodeOffset,
+		TrustedTarget:   true,
+		TrustedBindings: result.Chapters.Bindings,
+	}, anime)
+	if fail != nil {
+		assistRespondFail(c, normDir, targets, fail)
+		return
+	}
+	byPath := make(map[string]int, len(plan.inv.Desired))
+	for _, ep := range plan.inv.Desired {
+		byPath[ep.FilePath] = ep.EpNumber
+	}
+	bindings := make([]models.AssistMatchBinding, 0, len(targets))
+	seen := make(map[string]bool, len(targets))
+	for _, name := range targets {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if n, ok := byPath[name]; ok {
+			bindings = append(bindings, models.AssistMatchBinding{FileName: name, EpNumber: n})
+		}
+	}
+	utils.Success(c, models.AssistMatchResponse{
+		Status:    assistStatusMatched,
+		Candidate: result.Candidate,
+		Bindings:  bindings,
+		FilePath:  normDir,
+		FileNames: targets,
 	})
 }
 
