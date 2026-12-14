@@ -3,7 +3,17 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { ApiError } from '../api'
-import { deleteAnime, getAnime, listEpisodes, rebindAnime, scanAnime, updateAnime } from '../api/anime'
+import {
+  deleteAnime,
+  deleteMissing,
+  getAnime,
+  listEpisodes,
+  previewMissing,
+  rebindAnime,
+  scanAnime,
+  updateAnime,
+  type MissingPreview,
+} from '../api/anime'
 import { getAnimeProgress } from '../api/progress'
 import { useDownload } from '../composables/useDownload'
 import { useAuthStore } from '../stores/auth'
@@ -30,6 +40,14 @@ const coverFailed = ref(false)
 const showFullSummary = ref(false)
 const downloadError = ref('')
 const { downloadingId, downloadEpisode } = useDownload()
+// 清理失效剧集（契约 4.1 C1）：预览只在当前番剧、当前会话且未重扫时有效；
+// cleanupGeneration 递增即作废预览，迟到的预览/清理响应不再写回页面。
+const missingPreview = ref<MissingPreview | null>(null)
+const previewingMissing = ref(false)
+const deletingMissing = ref(false)
+const cleanupError = ref('')
+const cleanupMessage = ref('')
+let cleanupGeneration = 0
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
 // 提交前归一化为 0（后端 ep_count 为 int，无法绑定空字符串）。
 const editForm = reactive<{
@@ -102,6 +120,8 @@ async function saveEdit() {
 }
 
 async function handleScan() {
+  // 重扫会改变剧集快照，旧预览作废，须重新预览。
+  invalidateMissingPreview()
   scanning.value = true
   scanError.value = ''
   scanMessage.value = ''
@@ -146,6 +166,70 @@ async function handleDelete() {
     await router.replace({ name: 'anime-list' })
   } catch (e: unknown) {
     error.value = e instanceof ApiError ? e.message : '删除失败'
+  }
+}
+
+function invalidateMissingPreview() {
+  cleanupGeneration += 1
+  missingPreview.value = null
+  previewingMissing.value = false
+  deletingMissing.value = false
+  cleanupError.value = ''
+  cleanupMessage.value = ''
+}
+
+async function handlePreviewMissing() {
+  if (previewingMissing.value || deletingMissing.value) return
+  invalidateMissingPreview()
+  const generation = cleanupGeneration
+  const id = animeId.value
+  previewingMissing.value = true
+  try {
+    const preview = await previewMissing(id)
+    if (generation !== cleanupGeneration) return
+    missingPreview.value = preview
+  } catch (e: unknown) {
+    if (generation !== cleanupGeneration) return
+    cleanupError.value = e instanceof ApiError ? e.message : '预览失效剧集失败'
+  } finally {
+    if (generation === cleanupGeneration) previewingMissing.value = false
+  }
+}
+
+async function handleDeleteMissing() {
+  const preview = missingPreview.value
+  if (!preview || preview.items.length === 0 || deletingMissing.value || previewingMissing.value) return
+  if (
+    !window.confirm(
+      `确定清理这 ${preview.items.length} 集失效剧集吗？只删除数据库中的剧集记录、观看进度和待同步队列，磁盘文件不受影响。`,
+    )
+  ) {
+    return
+  }
+  const generation = cleanupGeneration
+  const id = animeId.value
+  deletingMissing.value = true
+  cleanupError.value = ''
+  cleanupMessage.value = ''
+  try {
+    // 携带预览快照与预览中的全部剧集 ID，由服务端复核后整批删除。
+    const result = await deleteMissing(
+      id,
+      preview.revision,
+      preview.items.map((item) => item.episode_id),
+    )
+    if (generation !== cleanupGeneration) return
+    missingPreview.value = null
+    await load()
+    if (generation !== cleanupGeneration) return
+    cleanupMessage.value = `已清理 ${result.deleted} 集失效剧集`
+  } catch (e: unknown) {
+    if (generation !== cleanupGeneration) return
+    // 失败（含快照冲突）后旧预览作废，必须重新预览。
+    missingPreview.value = null
+    cleanupError.value = `${e instanceof ApiError ? e.message : '清理失效剧集失败'}，请重新预览`
+  } finally {
+    if (generation === cleanupGeneration) deletingMissing.value = false
   }
 }
 
@@ -213,7 +297,16 @@ async function refreshProgress() {
   }
 }
 
-watch(animeId, () => void load(), { immediate: true })
+watch(
+  animeId,
+  () => {
+    invalidateMissingPreview()
+    void load()
+  },
+  { immediate: true },
+)
+// 会话变更（换号、退出）后清理预览作废。
+watch([() => authStore.token, () => authStore.user?.id], () => invalidateMissingPreview())
 </script>
 
 <template>
@@ -277,8 +370,16 @@ watch(animeId, () => void load(), { immediate: true })
             </button>
             <template v-if="authStore.isAdmin">
               <button type="button" class="action-btn" @click="openEdit">编辑信息</button>
-              <button type="button" class="action-btn" :disabled="scanning" @click="handleScan">
+              <button type="button" class="action-btn" :disabled="scanning || deletingMissing" @click="handleScan">
                 {{ scanning ? '扫描中...' : '扫描文件' }}
+              </button>
+              <button
+                type="button"
+                class="action-btn"
+                :disabled="scanning || previewingMissing || deletingMissing"
+                @click="handlePreviewMissing"
+              >
+                {{ previewingMissing ? '检查中...' : '清理失效剧集' }}
               </button>
               <button type="button" class="action-btn danger" @click="handleDelete">删除番剧</button>
             </template>
@@ -300,6 +401,48 @@ watch(animeId, () => void load(), { immediate: true })
           </form>
           <p v-if="scanMessage" class="scan-msg" role="status">{{ scanMessage }}</p>
           <p v-if="scanError" class="error-msg" role="alert">{{ scanError }}</p>
+          <p v-if="authStore.isAdmin && cleanupMessage" class="scan-msg" role="status">{{ cleanupMessage }}</p>
+          <p v-if="authStore.isAdmin && cleanupError" class="error-msg" role="alert">{{ cleanupError }}</p>
+          <section
+            v-if="authStore.isAdmin && missingPreview"
+            class="cleanup-panel"
+            aria-labelledby="cleanup-title"
+          >
+            <h2 id="cleanup-title">清理失效剧集</h2>
+            <p class="cleanup-note">
+              只删除数据库中的剧集记录、全部用户的观看进度和待同步队列，磁盘文件不受影响。
+            </p>
+            <p v-if="missingPreview.items.length === 0" class="cleanup-empty">没有失效剧集，所有剧集文件均在磁盘上</p>
+            <template v-else>
+              <table class="cleanup-table" aria-label="失效剧集列表">
+                <thead>
+                  <tr><th scope="col">集号</th><th scope="col">文件</th><th scope="col">观看进度</th><th scope="col">待同步</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in missingPreview.items" :key="item.episode_id">
+                    <td>第 {{ item.ep_number }} 话</td>
+                    <td class="cleanup-file">{{ item.file_name }}</td>
+                    <td>{{ item.progress_count }} 条</td>
+                    <td>{{ item.pending_count }} 条</td>
+                  </tr>
+                </tbody>
+              </table>
+            </template>
+            <div class="form-actions">
+              <button
+                v-if="missingPreview.items.length > 0"
+                type="button"
+                class="action-btn danger"
+                :disabled="deletingMissing"
+                @click="handleDeleteMissing"
+              >
+                {{ deletingMissing ? '清理中...' : `确认清理 ${missingPreview.items.length} 集` }}
+              </button>
+              <button type="button" class="action-btn" :disabled="deletingMissing" @click="invalidateMissingPreview">
+                关闭
+              </button>
+            </div>
+          </section>
         </div>
       </header>
 
@@ -405,6 +548,14 @@ h1 { max-width: 780px; margin: 14px 0 8px; color: var(--text-color); font-size: 
 .actions, .form-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .rebind-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 14px; max-width: 420px; }
 .rebind-form .form-field { flex: 1 1 180px; }
+.cleanup-panel { max-width: 680px; margin-top: 16px; padding: 16px; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--surface-color); }
+.cleanup-panel h2 { margin-bottom: 8px; color: var(--text-color); font-size: 16px; font-weight: 700; }
+.cleanup-note, .cleanup-empty { margin-bottom: 12px; color: var(--text-secondary); font-size: 13px; }
+.cleanup-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.cleanup-table th, .cleanup-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-color); text-align: left; }
+.cleanup-table th { color: var(--text-muted-color); font-weight: 600; }
+.cleanup-file { overflow-wrap: anywhere; }
+.cleanup-panel .form-actions { margin-top: 12px; }
 .scan-msg { margin-top: 12px; color: var(--success-color); font-size: 13px; }
 .detail-summary { padding: 32px 0; border-bottom: 1px solid var(--border-color); }
 .section-heading { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 14px; }
