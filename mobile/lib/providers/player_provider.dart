@@ -294,6 +294,18 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// 播放自然完成仍可上报已看。只属于本会话（本集本身份），不跨集/跨会话。
   int? _lateRemoteFloor;
 
+  /// 远端断点查询已超时但仍在途：期间非已看的自动进度写只暂存最新一次（不落盘），
+  /// 由迟到结果裁决——远端领先则丢弃暂存，否则（含请求失败）补写暂存，不丢进度。
+  /// 用户主动 seek 成功即结束在途协调并丢弃暂存。暂存同步捕获身份与发件箱，
+  /// 释放（退出/换集）后迟到结果仍可裁决。
+  bool _remoteResumeInFlight = false;
+  ({ProgressOutbox outbox, SessionStamp stamp, PendingProgress record})?
+  _heldProgress;
+
+  /// 用户主动 seek 成功次数；迟到远端断点只在请求发出后没有成功 seek 时才保护
+  /// （失败的 seek 不算用户已调整进度）。
+  int _seekSuccessSeq = 0;
+
   /// 自动保存失败只提示一次，避免定时器反复弹出。
   bool _autoSaveFailureNotified = false;
 
@@ -550,17 +562,21 @@ class PlayerNotifier extends Notifier<PlayerState> {
   ) async {
     final episodeId = config.episodeId;
     final revision = snapshot?.revision ?? 0;
-    // 请求发出时的用户 seek 序号：迟到前用户已主动调整进度则不再保护远端断点。
-    final seekSeq = _seekSeq;
+    // 请求发出时的用户成功 seek 序号：迟到前用户已主动 seek 成功则不再保护远端断点。
+    final seekSeq = _seekSuccessSeq;
     final request = _progressApi.getEpisodeProgress(episodeId);
     final EpisodeProgress remote;
     try {
       remote = await request.timeout(timeout);
     } on TimeoutException {
+      if (_seekSuccessSeq == seekSeq) {
+        _remoteResumeInFlight = true;
+      }
       unawaited(
         request.then<void>(
           (late) => _acceptLateRemote(outbox, stamp, late, revision, seekSeq),
-          onError: (Object _, StackTrace _) {},
+          // 请求最终失败：没有远端断点可保护，补写在途期间暂存的进度。
+          onError: (Object _, StackTrace _) => _settleHeldProgress(null),
         ),
       );
       return null;
@@ -617,15 +633,38 @@ class PlayerNotifier extends Notifier<PlayerState> {
     int seekSeq,
   ) async {
     await _acceptRemote(outbox, stamp, remote, revision);
+    _settleHeldProgress(remote.position);
     if (!_mayApplyAsyncResult()) {
       return;
     }
-    if (_seekSeq == seekSeq) {
+    if (_seekSuccessSeq == seekSeq) {
       _protectLateRemote(remote.position);
     }
     if (remote.watched && !state.isWatched) {
       _setState(state.copyWith(isWatched: true));
     }
+  }
+
+  /// 结束在途协调：暂存位置领先远端（或远端无结果）时补写暂存，否则丢弃。
+  /// 不读 state/ref，会话已释放后仍可执行。
+  void _settleHeldProgress(int? remotePosition) {
+    _remoteResumeInFlight = false;
+    final held = _heldProgress;
+    _heldProgress = null;
+    if (held == null ||
+        (remotePosition != null && held.record.position <= remotePosition)) {
+      return;
+    }
+    final persisted = held.outbox.persist(held.stamp, held.record);
+    unawaited(
+      persisted.then<void>((ok) {
+        if (ok) {
+          unawaited(
+            _flushInBackground(held.outbox, held.stamp, held.record.episodeId),
+          );
+        }
+      }, onError: (Object _, StackTrace _) {}),
+    );
   }
 
   void _protectLateRemote(int remotePosition) {
@@ -1335,8 +1374,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
       }
       // 用户主动 seek 成功：解除恢复失败后的自动进度写屏蔽（失败不解锁）。
       _autoWriteBlockedUntil = null;
-      // 主动 seek（含回看）成功同样解除迟到远端断点保护。
+      // 主动 seek（含回看）成功同样解除迟到远端断点保护，并结束在途协调（丢弃暂存）。
       _lateRemoteFloor = null;
+      _seekSuccessSeq++;
+      _remoteResumeInFlight = false;
+      _heldProgress = null;
       _setState(state.copyWith(position: target, isCompleted: false));
     } catch (_) {
       if (_disposed || _disposing) {
@@ -1573,6 +1615,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
     return _persistProgress(
       position: state.position,
       watched: forceWatched || _isWatched(state.position),
+      // 远端断点在途：只暂存，由迟到结果裁决（自然完成仍直接上报已看）。
+      hold: _remoteResumeInFlight && !forceWatched,
     );
   }
 
@@ -1583,6 +1627,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   Future<bool> _persistProgress({
     required Duration position,
     required bool watched,
+    bool hold = false,
   }) {
     if (_disposed || !_hasOpened) {
       return Future<bool>.value(true);
@@ -1603,17 +1648,21 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
     final episodeId = config.episodeId;
     final outbox = ref.read(progressOutboxProvider);
-    final persisted = outbox.persist(
-      stamp,
-      PendingProgress(
-        serverUrl: config.serverUrl,
-        userId: config.userId,
-        episodeId: episodeId,
-        position: safePosition,
-        watched: watched,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      ),
+    final record = PendingProgress(
+      serverUrl: config.serverUrl,
+      userId: config.userId,
+      episodeId: episodeId,
+      position: safePosition,
+      watched: watched,
+      updatedAt: DateTime.now().toUtc().toIso8601String(),
     );
+    if (hold) {
+      _heldProgress = (outbox: outbox, stamp: stamp, record: record);
+      return Future<bool>.value(true);
+    }
+    // 实际写入晚于任何暂存，暂存作废。
+    _heldProgress = null;
+    final persisted = outbox.persist(stamp, record);
     // 先完成持久化再异步启动补报；长寿命发件箱继续发送，不读失效 ref。
     unawaited(
       persisted.then<void>((ok) {

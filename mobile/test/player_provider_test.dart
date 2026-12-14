@@ -247,6 +247,7 @@ void main() {
   _episodePickerTests();
   _fwpTests();
   _r22Tests();
+  _r22bTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -3496,6 +3497,314 @@ void _r22Tests() {
       );
       expect(tester.takeException(), isNull);
 
+      await harness.unmount();
+    });
+  });
+}
+
+/// R22B-P1_1 共用起步：本地缓存 200、服务端 500；远端 GET 超时后从 200 起播，远端响应仍在途。
+Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)> _r22bPendingStart(
+  WidgetTester tester,
+) async {
+  final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+  final natives = _Natives(
+    animeApi: _pickerAnimeApi(),
+    progressApi: progress,
+    downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+    initialPrefs: {
+      'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+    },
+  );
+  final harness = await _mountWatchRoute(
+    tester,
+    natives: natives,
+    expectPlaying: false,
+  );
+  final config = _routeConfig(100, episodeNumber: 1);
+  final player = natives.players.single;
+  await _elapse(tester, const Duration(milliseconds: 900));
+  expect(player.opened.single.start, const Duration(seconds: 200));
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(const Duration(seconds: 200));
+  await _settleIo(tester);
+  expect(harness.stateOf(config).isRestoring, isFalse);
+  expect(harness.stateOf(config).isPlaying, isTrue);
+  final notifier = harness.container.read(playerProvider(config).notifier);
+  return (harness, progress, notifier);
+}
+
+Iterable<_ReportCall> _r22bLowReports(_ScriptedProgressApi progress) => progress
+    .reports
+    .where((c) => c.episodeId == 100 && c.position > 0 && c.position < 500);
+
+void _r22bTests() {
+  group('R22B-P1_1 远端断点在途时的自动保存协调', () {
+    testWidgets('R22B-P1_1 场景1：远端返回前播到 203 暂停，迟到 500 后不上报 203、缓存保持 500', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(seconds: 203));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(_r22bLowReports(progress), isEmpty);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+
+      // 迟到 500 之后照旧受 R22-1 保护：继续播到 210 暂停也不写。
+      player.setPosition(const Duration(seconds: 210));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_r22bLowReports(progress), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 远端返回前退出播放器：末次保存不以 203 覆盖迟到的 500', (tester) async {
+      final (harness, progress, _) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(seconds: 203));
+      await _settleIo(tester, 2);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(PlayerScreen), findsNothing);
+
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester, 30);
+      expect(_r22bLowReports(progress), isEmpty);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 远端返回前换集：旧集不以 203 覆盖迟到的 500，新集正常上报', (tester) async {
+      final (harness, progress, _) = await _r22bPendingStart(tester);
+      final natives = harness.natives;
+      natives.players.single.setPosition(const Duration(seconds: 203));
+      await _settleIo(tester, 2);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(PlayerScreen)),
+      ).removeCurrentSnackBar();
+      await _settleIo(tester);
+      expect(_controlsOpacity(tester), 1);
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester, 30);
+      expect(_r22bLowReports(progress), isEmpty);
+      expect(
+        _resumeRecords(
+          natives,
+        ).where((r) => r['episode_id'] == 100).single['position'],
+        500,
+      );
+
+      final config = _routeConfig(105, episodeNumber: 5);
+      final second = natives.players.last;
+      second.durationController.add(const Duration(minutes: 24));
+      second.setPosition(const Duration(seconds: 30));
+      await _settleIo(tester, 2);
+      await harness.container.read(playerProvider(config).notifier).pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 105 && c.position == 30),
+        hasLength(1),
+      );
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 场景2：远端返回前 seek 失败，迟到 500 仍建立保护，208 暂停不上报', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      player.failNextSeek = true;
+      await notifier.seek(const Duration(seconds: 150));
+      await _settleIo(tester, 2);
+      expect(player.seeks.last, const Duration(seconds: 150));
+
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      player.setPosition(const Duration(seconds: 208));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_r22bLowReports(progress), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 迟到 500 后 seek 失败不解除保护', (tester) async {
+      final (harness, progress, notifier) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      player.failNextSeek = true;
+      await notifier.seek(const Duration(seconds: 150));
+      await _settleIo(tester, 2);
+      player.setPosition(const Duration(seconds: 208));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_r22bLowReports(progress), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 远端返回前主动 seek 成功：回看位置立即正常上报，迟到 500 不覆盖', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      await notifier.seek(const Duration(seconds: 50));
+      await _settleIo(tester, 2);
+      player.setPosition(const Duration(seconds: 60));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 60),
+        hasLength(1),
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 60);
+
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(_resumeRecords(harness.natives).single['position'], 60);
+      player.setPosition(const Duration(seconds: 70));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 70),
+        hasLength(1),
+      );
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 远端最终失败：在途期间暂停的 203 补写，不丢进度', (tester) async {
+      final (harness, progress, notifier) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(seconds: 203));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+
+      progress.progressError = StateError('offline');
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 203),
+        hasLength(1),
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 203);
+
+      // 之后恢复正常自动保存。
+      player.setPosition(const Duration(seconds: 220));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 220),
+        hasLength(1),
+      );
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 迟到远端低于本地：在途期间暂停的 203 补写', (tester) async {
+      final (harness, progress, notifier) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(seconds: 203));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+
+      progress.remotePositions[100] = 100;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 203),
+        hasLength(1),
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 203);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 远端在途时自然播完仍上报已看', (tester) async {
+      final (harness, progress, _) = await _r22bPendingStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(minutes: 24));
+      await _settleIo(tester, 2);
+      player.completedController.add(true);
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.watched),
+        isNotEmpty,
+      );
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(_resumeRecords(harness.natives).single['watched'], isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22B-P1_1 远端未超时时正常播放与上报不受影响', (tester) async {
+      final progress = _ScriptedProgressApi()..remotePositions[100] = 500;
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+        initialPrefs: {
+          'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+        },
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.single;
+      await _settleIo(tester);
+      expect(player.opened.single.start, const Duration(seconds: 500));
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 500));
+      await _settleIo(tester);
+      player.setPosition(const Duration(seconds: 510));
+      await _settleIo(tester, 2);
+      await harness.container.read(playerProvider(config).notifier).pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 510),
+        hasLength(1),
+      );
+      expect(_resumeRecords(natives).single['position'], 510);
+      expect(tester.takeException(), isNull);
       await harness.unmount();
     });
   });
