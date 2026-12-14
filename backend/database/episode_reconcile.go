@@ -22,7 +22,7 @@ type EpisodeReconcileInput struct {
 	Desired       []models.Episode // 本次期望；新行 ID=0，已有行 ID 由事务按文件身份确定
 	PresentFiles  []string
 	Renames       []EpisodeRename
-	RemoveMissing bool // 单番 v2=true，全库 v2=false；未解析不等于已删除
+	RemoveMissing bool // 常规路径（单番、收件箱、全库）均为 false；未解析不等于已删除，删除只走显式清理
 }
 
 // 包级哨兵：调用方用 errors.Is 判定，勿依赖文案。
@@ -49,6 +49,7 @@ type reconcileInsert struct {
 }
 
 // ReconcileEpisodes 按文件身份优先做 CAS 认领（契约 4.4）。
+// 与 ValidateEpisodePlan 共用 checkReconcileTx 校验段；仅本入口写入并经过提交钩子。
 func ReconcileEpisodes(animeID int64, input EpisodeReconcileInput) error {
 	if err := validateReconcileInput(animeID, input); err != nil {
 		return err
@@ -60,43 +61,12 @@ func ReconcileEpisodes(animeID int64, input EpisodeReconcileInput) error {
 	}
 	defer tx.Rollback()
 
-	anime, err := scanAnime(tx.QueryRow(animeSelect+" WHERE id = ?", animeID))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrEpisodeSnapshotChanged
-		}
-		return fmt.Errorf("读取番剧失败: %w", err)
-	}
-	if !animeCASEqual(*anime, input.ExpectedAnime) || anime.ID != animeID {
-		return ErrEpisodeSnapshotChanged
-	}
-
-	oldEps, err := listEpisodesTx(tx, animeID)
-	if err != nil {
-		return err
-	}
-	if !episodeCASEqual(oldEps, input.Expected) {
-		return ErrEpisodeSnapshotChanged
-	}
-
-	updates, inserts, deletes, err := planReconcile(oldEps, input)
+	checked, err := checkReconcileTx(tx, animeID, input)
 	if err != nil {
 		return err
 	}
 
-	// 跨 anime 认领复查：Desired 最终路径不得已被同目录其他番剧占用。
-	for _, u := range updates {
-		if err := checkCrossAnimeClaimTx(tx, animeID, anime.FilePath, u.filePath); err != nil {
-			return err
-		}
-	}
-	for _, ins := range inserts {
-		if err := checkCrossAnimeClaimTx(tx, animeID, anime.FilePath, ins.filePath); err != nil {
-			return err
-		}
-	}
-
-	if err := applyReconcileWrites(tx, animeID, oldEps, updates, inserts, deletes); err != nil {
+	if err := applyReconcileWrites(tx, animeID, checked.oldEps, checked.updates, checked.inserts, checked.deletes); err != nil {
 		return err
 	}
 
@@ -110,6 +80,55 @@ func ReconcileEpisodes(animeID int64, input EpisodeReconcileInput) error {
 		return fmt.Errorf("提交认领事务失败: %w", err)
 	}
 	return nil
+}
+
+// reconcileChecked 无写入校验段的产物：事务内旧快照与待执行的更新/新增/删除。
+type reconcileChecked struct {
+	oldEps  []models.Episode
+	updates []reconcileUpdate
+	inserts []reconcileInsert
+	deletes []int64
+}
+
+// checkReconcileTx 认领事务的无写入校验段（ReconcileEpisodes 与 ValidateEpisodePlan 共用）：
+// 番剧 CAS → 剧集全量 CAS → planReconcile → 跨番剧认领复查。只读，不执行任何写入。
+func checkReconcileTx(tx *sql.Tx, animeID int64, input EpisodeReconcileInput) (reconcileChecked, error) {
+	anime, err := scanAnime(tx.QueryRow(animeSelect+" WHERE id = ?", animeID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return reconcileChecked{}, ErrEpisodeSnapshotChanged
+		}
+		return reconcileChecked{}, fmt.Errorf("读取番剧失败: %w", err)
+	}
+	if !animeCASEqual(*anime, input.ExpectedAnime) || anime.ID != animeID {
+		return reconcileChecked{}, ErrEpisodeSnapshotChanged
+	}
+
+	oldEps, err := listEpisodesTx(tx, animeID)
+	if err != nil {
+		return reconcileChecked{}, err
+	}
+	if !episodeCASEqual(oldEps, input.Expected) {
+		return reconcileChecked{}, ErrEpisodeSnapshotChanged
+	}
+
+	updates, inserts, deletes, err := planReconcile(oldEps, input)
+	if err != nil {
+		return reconcileChecked{}, err
+	}
+
+	// 跨 anime 认领复查：Desired 最终路径不得已被同目录其他番剧占用。
+	for _, u := range updates {
+		if err := checkCrossAnimeClaimTx(tx, animeID, anime.FilePath, u.filePath); err != nil {
+			return reconcileChecked{}, err
+		}
+	}
+	for _, ins := range inserts {
+		if err := checkCrossAnimeClaimTx(tx, animeID, anime.FilePath, ins.filePath); err != nil {
+			return reconcileChecked{}, err
+		}
+	}
+	return reconcileChecked{oldEps: oldEps, updates: updates, inserts: inserts, deletes: deletes}, nil
 }
 
 func validateReconcileInput(animeID int64, input EpisodeReconcileInput) error {
