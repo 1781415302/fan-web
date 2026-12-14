@@ -571,6 +571,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
     final revision = snapshot?.revision ?? 0;
     // 请求发出时的用户成功 seek 序号：迟到前用户已主动 seek 成功则不再保护远端断点。
     final seekSeq = _seekSuccessSeq;
+    // 请求发起次序：其结果写缓存时，早于此暂存的旧会话进度不得再补写覆盖（R22C-P1_1）。
+    final requestOrder = outbox.reserveWriteOrder();
     final request = _progressApi.getEpisodeProgress(episodeId);
     final EpisodeProgress remote;
     try {
@@ -581,7 +583,14 @@ class PlayerNotifier extends Notifier<PlayerState> {
       }
       unawaited(
         request.then<void>(
-          (late) => _acceptLateRemote(outbox, stamp, late, revision, seekSeq),
+          (late) => _acceptLateRemote(
+            outbox,
+            stamp,
+            late,
+            revision,
+            seekSeq,
+            requestOrder,
+          ),
           // 请求最终失败：没有远端断点可保护，补写在途期间暂存的进度。
           onError: (Object _, StackTrace _) => _settleHeldProgress(null),
         ),
@@ -594,7 +603,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (!_initStillValid()) {
       return null;
     }
-    if (await _acceptRemote(outbox, stamp, remote, revision)) {
+    if (await _acceptRemote(outbox, stamp, remote, revision, requestOrder)) {
       final cached = snapshot?.local;
       final position = remote.position > 0
           ? remote.position
@@ -622,9 +631,15 @@ class PlayerNotifier extends Notifier<PlayerState> {
     SessionStamp stamp,
     EpisodeProgress remote,
     int revision,
+    int requestOrder,
   ) async {
     try {
-      return await outbox.acceptRemote(stamp, remote, revision);
+      return await outbox.acceptRemote(
+        stamp,
+        remote,
+        revision,
+        requestOrder: requestOrder,
+      );
     } catch (_) {
       return false;
     }
@@ -638,8 +653,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
     EpisodeProgress remote,
     int revision,
     int seekSeq,
+    int requestOrder,
   ) async {
-    await _acceptRemote(outbox, stamp, remote, revision);
+    await _acceptRemote(outbox, stamp, remote, revision, requestOrder);
     _settleHeldProgress(remote.position);
     if (!_mayApplyAsyncResult()) {
       return;

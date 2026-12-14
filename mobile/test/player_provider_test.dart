@@ -3914,6 +3914,57 @@ void _r22cTests() {
       );
     });
 
+    Future<void> runReopenRemoteScenario(
+      WidgetTester tester,
+      void Function(_ScriptedProgressApi progress) settleOld,
+    ) async {
+      final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+      // 重开同一集：新会话远端 GET 立即成功返回 500，经 acceptRemote 写入缓存。
+      progress.progressGate = null;
+      progress.remotePositions[100] = 500;
+      await tester.tap(find.byKey(const Key('open-player')));
+      await _settleIo(tester, 20);
+      final natives = harness.natives;
+      expect(natives.players, hasLength(2));
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.last;
+      expect(player.opened.single.start, const Duration(seconds: 500));
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 500));
+      await _settleIo(tester);
+      expect(harness.stateOf(config).isRestoring, isFalse);
+      expect(_resumeRecords(natives).single['position'], 500);
+
+      // 第一次播放的旧请求迟到返回。
+      settleOld(progress);
+      firstGate.complete();
+      await _settleIo(tester, 30);
+      expect(_r22cReportedPositions(progress).toList(), isEmpty);
+      expect(_outboxRecords(natives), isEmpty);
+      expect(_resumeRecords(natives).single['position'], 500);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    }
+
+    testWidgets('R22C-P1_1 退出后重开、新会话远端 500 已写缓存，旧请求迟到失败：不补写 203、缓存保持 500', (
+      tester,
+    ) async {
+      await runReopenRemoteScenario(
+        tester,
+        (progress) => progress.progressError = StateError('offline'),
+      );
+    });
+
+    testWidgets('R22C-P1_1 退出后重开、新会话远端 500 已写缓存，旧请求迟到返回较低远端：不补写 203、缓存保持 500', (
+      tester,
+    ) async {
+      // 旧请求与新请求共用替身：改为较低远端仅影响尚未完成的旧请求。
+      await runReopenRemoteScenario(
+        tester,
+        (progress) => progress.remotePositions[100] = 100,
+      );
+    });
+
     testWidgets('R22C-P1_1 正常退出后旧请求迟到失败：无更新进度时仍补写暂存 203', (tester) async {
       final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
       progress.progressError = StateError('offline');

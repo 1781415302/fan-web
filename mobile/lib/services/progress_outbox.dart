@@ -90,7 +90,8 @@ class ProgressOutbox {
   /// 反映自动进度写的原始发起顺序。
   int _writeOrder = 0;
 
-  /// 按身份键记录最近一次已落盘（含合并）persist 的写入次序，供 [persistIfNoNewer] 判定。
+  /// 按身份键记录最近一次已落盘（含合并）persist 的写入次序，以及带 requestOrder 的
+  /// [acceptRemote] 实际写缓存时其远端请求的发起次序，供 [persistIfNoNewer] 判定。
   final Map<String, int> _persistedOrders = <String, int>{};
 
   /// 已排入网络链但尚未开始的单集补报：同键只安排一次后继。
@@ -273,11 +274,15 @@ class ProgressOutbox {
 
   /// 存储链内 CAS 接受远端进度：版本不同、有 pending、身份变化均 false（契约 4.9）。
   /// true 时已更新确认缓存（已看取并集，远端 0 不清本地正断点），允许调用方使用该响应。
+  ///
+  /// [requestOrder] 为远端请求发起时经 [reserveWriteOrder] 取得的次序：实际写入缓存时
+  /// 按该次序登记为同集最新进度，晚于它暂存的进度补写不受影响，早于它暂存的放弃补写。
   Future<bool> acceptRemote(
     SessionStamp owner,
     EpisodeProgress progress,
-    int revision,
-  ) {
+    int revision, {
+    int? requestOrder,
+  }) {
     if (progress.episodeId <= 0 || !_owns(owner)) {
       return Future<bool>.value(false);
     }
@@ -315,6 +320,10 @@ class ProgressOutbox {
         _trimResume(resume, owner.serverUrl, owner.userId);
         await _writeStore(_resumeKey, resume);
         _touch(key);
+        if (requestOrder != null &&
+            requestOrder > (_persistedOrders[key] ?? 0)) {
+          _persistedOrders[key] = requestOrder;
+        }
         return true;
       } on StateError {
         // 本地存储不可读或写入失败：不能宣称已更新缓存。
