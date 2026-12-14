@@ -1,9 +1,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
 import { ApiError, TOKEN_STORAGE_KEY } from '../api'
+import { PlaybackLedger } from '../composables/playbackLedger'
 import WatchView from './WatchView.vue'
 
 const mocks = vi.hoisted(() => ({
@@ -1121,5 +1122,465 @@ describe('WatchView manual watched', () => {
     expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
     expect(mocks.reportProgress).toHaveBeenCalledWith(3, 0, true)
     wrapper.unmount()
+  })
+})
+
+describe('FWW 播放断点账本 PlaybackLedger', () => {
+  it('契约例：GET 捕获 pending 75，ACK 先到，GET 返回 30 → 恢复 75；新会话 GET 返回 30 → 恢复 30', () => {
+    const ledger = new PlaybackLedger()
+    const s30 = ledger.record('token-A', 3, 30, false)
+    ledger.settle(s30, true)
+    const s75 = ledger.record('token-A', 3, 75, false)
+    expect(s75).toEqual({ token: 'token-A', episodeId: 3, seq: s30.seq + 1, position: 75, watched: false })
+    const fence = ledger.beginRead(3)
+    expect(fence.pending).toBe(true)
+    ledger.settle(s75, true)
+    expect(ledger.resume(3, fence, 30)).toBe(75)
+
+    const fresh = new PlaybackLedger()
+    expect(fresh.resume(3, fresh.beginRead(3), 30)).toBe(30)
+  })
+
+  it('未登记的集返回 remote；已确认且读取期间无新写入时以 GET 为准', () => {
+    const ledger = new PlaybackLedger()
+    expect(ledger.beginRead(9)).toEqual({ seq: 0, pending: false })
+    expect(ledger.resume(9, ledger.beginRead(9), 42)).toBe(42)
+    const stamp = ledger.record(null, 3, 75, false)
+    ledger.settle(stamp, true)
+    const fence = ledger.beginRead(3)
+    expect(fence.pending).toBe(false)
+    expect(ledger.resume(3, fence, 120)).toBe(120)
+    expect(ledger.resume(3, fence, 75)).toBe(75)
+  })
+
+  it('读取期间序号增长或尚未确认时采用本地最新正位置', () => {
+    const ledger = new PlaybackLedger()
+    const fence = ledger.beginRead(3)
+    const stamp = ledger.record(null, 3, 40, false)
+    // 读取开始时未登记，但读取期间有新写入：即使写入已确认也用本地
+    ledger.settle(stamp, true)
+    expect(ledger.resume(3, fence, 10)).toBe(40)
+    // 读取开始时已确认，读取期间又记录了新位置但尚未确认
+    const fence2 = ledger.beginRead(3)
+    ledger.record(null, 3, 55, false)
+    expect(ledger.resume(3, fence2, 40)).toBe(55)
+  })
+
+  it('旧序号 ACK 不卸下较新的 pending，失败保留待确认', () => {
+    const ledger = new PlaybackLedger()
+    const older = ledger.record(null, 3, 30, false)
+    const newer = ledger.record(null, 3, 75, false)
+    ledger.settle(older, true)
+    expect(ledger.beginRead(3).pending).toBe(true)
+    ledger.settle(newer, false)
+    const fence = ledger.beginRead(3)
+    expect(fence.pending).toBe(true)
+    expect(ledger.resume(3, fence, 30)).toBe(75)
+    // 重试成功后确认，之后以 GET 为准
+    const retry = ledger.record(null, 3, 80, false)
+    ledger.settle(retry, true)
+    const after = ledger.beginRead(3)
+    expect(after.pending).toBe(false)
+    expect(ledger.resume(3, after, 80)).toBe(80)
+  })
+
+  it('position=0 只合并 watched，不抹掉正位置；主动回拖取最新而非最大', () => {
+    const ledger = new PlaybackLedger()
+    const s75 = ledger.record(null, 3, 75, false)
+    const zero = ledger.record(null, 3, 0, true)
+    expect(zero).toMatchObject({ position: 0, watched: true, seq: s75.seq + 1 })
+    // 0 记录的 ACK 不能确认 75（服务端对 0 保留原正位置，75 仍未确认）
+    ledger.settle(zero, true)
+    expect(ledger.resume(3, ledger.beginRead(3), 10)).toBe(75)
+    ledger.settle(s75, true)
+    const back = ledger.record(null, 3, 8, false)
+    expect(ledger.resume(3, ledger.beginRead(3), 75)).toBe(8)
+    ledger.settle(back, true)
+    expect(ledger.resume(3, ledger.beginRead(3), 8)).toBe(8)
+  })
+
+  it('各集独立索引', () => {
+    const ledger = new PlaybackLedger()
+    ledger.record(null, 3, 75, false)
+    expect(ledger.resume(7, ledger.beginRead(7), 12)).toBe(12)
+    expect(ledger.resume(3, ledger.beginRead(3), 12)).toBe(75)
+  })
+})
+
+describe('FWW WatchView 断点恢复与迟到读写', () => {
+  // 用例中途断言失败时也要卸载组件，避免遗留实例继续响应路由变化、消费后续用例的 mock。
+  const mountedWrappers: Array<ReturnType<typeof mountWatch>> = []
+  function mountView() {
+    const wrapper = mountWatch()
+    mountedWrappers.push(wrapper)
+    return wrapper
+  }
+
+  afterEach(() => {
+    for (const wrapper of mountedWrappers.splice(0)) {
+      try {
+        wrapper.unmount()
+      } catch {
+        // 用例内已卸载
+      }
+    }
+  })
+
+  type ProgressRow = { episode_id: number; position: number; watched: boolean; updated_at: string }
+
+  function progressRow(episodeId: number, position: number, watched: boolean): ProgressRow {
+    return { episode_id: episodeId, position, watched, updated_at: '2026-01-01T00:00:00Z' }
+  }
+
+  function progressMap(wrapper: ReturnType<typeof mountWatch>) {
+    return (wrapper.vm as unknown as { progressByEpisode: Map<number, ProgressRow> }).progressByEpisode
+  }
+
+  function episodeRowState(wrapper: ReturnType<typeof mountWatch>, index: number) {
+    return wrapper.findAll('.episode-item')[index]?.find('.episode-state').text()
+  }
+
+  async function statusText(wrapper: ReturnType<typeof mountWatch>) {
+    await nextTick()
+    return wrapper.find('.status-message').text()
+  }
+
+  function setPlayback(currentTime: number, duration: number) {
+    const player = mocks.lastPlayer as unknown as { currentTime: number; duration: number }
+    player.currentTime = currentTime
+    player.duration = duration
+  }
+
+  // 模拟媒体元数据加载：播放器按加载时选定的断点 seek，返回 seek 后的位置。
+  function loadMetadata(duration = 1000) {
+    setPlayback(0, duration)
+    mocks.lastPlayer!.emit('video:loadedmetadata')
+    return mocks.lastPlayer!.currentTime
+  }
+
+  async function switchRoute(epId: string, id = '1') {
+    mocks.route!.params.id = id
+    mocks.route!.params.epId = epId
+    await nextTick()
+    await flushPromises()
+  }
+
+  // A 播放到 30 并保存成功，再到 75 切到 B（销毁时末次保存 75 的 ACK 由调用方控制），返回该 ACK。
+  async function watchA30Then75ToB() {
+    const wrapper = mountView()
+    await flushPromises()
+    setPlayback(30, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 30, false)
+    const ack75 = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack75.promise)
+    setPlayback(75, 1000)
+    await switchRoute('7')
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 75, false)
+    return { wrapper, ack75 }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    // 丢弃前面用例遗留的 *Once 队列，保证本组每个用例的读写顺序只由自身决定
+    mocks.getAnimeProgress.mockReset()
+    mocks.reportProgress.mockReset()
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+    mocks.artOptions.length = 0
+    mocks.artOn.length = 0
+    mocks.lastPlayer = null
+    mocks.route!.params.id = '1'
+    mocks.route!.params.epId = '3'
+    mocks.getAnime.mockImplementation(async (id: number) => ({
+      id,
+      title: `Test Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 1,
+      cover: '',
+      summary: '',
+      ep_count: 2,
+      file_path: '.',
+      created_at: '',
+    }))
+    mocks.listEpisodes.mockImplementation(async () => [
+      { id: 3, anime_id: 1, ep_number: 1, title: '', file_path: 'ep1.mp4', duration: 0 },
+      { id: 7, anime_id: 1, ep_number: 2, title: '', file_path: 'ep2.mp4', duration: 0 },
+    ])
+    mocks.getAnimeProgress.mockResolvedValue([])
+    mocks.reportProgress.mockResolvedValue(undefined)
+    mocks.getSubtitleTracks.mockResolvedValue([])
+    mocks.requestMediaToken.mockImplementation(async (episodeId: number) => ({
+      token: `media-${episodeId}`,
+      expires_at: new Date(Date.now() + 12 * 3600_000).toISOString(),
+    }))
+  })
+
+  it('A30→75→B→A：GET 先返回 30、ACK 后到 → 恢复 75，迟到 ACK 不再 seek', async () => {
+    const { wrapper, ack75 } = await watchA30Then75ToB()
+    const staleRead = deferred<ProgressRow[]>()
+    mocks.getAnimeProgress.mockImplementationOnce(() => staleRead.promise)
+    mocks.route!.params.epId = '3'
+    await nextTick()
+    staleRead.resolve([progressRow(3, 30, false)])
+    await flushPromises()
+
+    expect(await statusText(wrapper)).toBe('正在恢复播放位置')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 75, watched: false })
+    expect(episodeRowState(wrapper, 0)).toBe('进行中')
+    expect(loadMetadata()).toBe(75)
+    expect(await statusText(wrapper)).toBe('已恢复到 01:15')
+
+    // 迟到的旧集 ACK：不 seek、不改当前列表位置
+    setPlayback(80, 1000)
+    ack75.resolve()
+    await flushPromises()
+    expect(mocks.lastPlayer!.currentTime).toBe(80)
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 75 })
+    wrapper.unmount()
+  })
+
+  it('A30→75→B→A：ACK 先到、GET 后返回旧库 30 → 仍恢复 75', async () => {
+    const { wrapper, ack75 } = await watchA30Then75ToB()
+    const staleRead = deferred<ProgressRow[]>()
+    mocks.getAnimeProgress.mockImplementationOnce(() => staleRead.promise)
+    mocks.route!.params.epId = '3'
+    await nextTick()
+    ack75.resolve()
+    await flushPromises()
+    staleRead.resolve([progressRow(3, 30, false)])
+    await flushPromises()
+
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 75 })
+    expect(loadMetadata()).toBe(75)
+    wrapper.unmount()
+  })
+
+  it('75 已确认后再读取以 GET 为准（含其他端更新的位置），恢复只按 duration 夹紧', async () => {
+    const { wrapper, ack75 } = await watchA30Then75ToB()
+    ack75.resolve()
+    await flushPromises()
+
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 120, false)])
+    await switchRoute('3')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 120 })
+    expect(loadMetadata()).toBe(120)
+
+    // 再切走（末次保存 0.5s 不上报），GET 返回超过时长的位置 → 夹紧到 duration-1
+    setPlayback(0.5, 100)
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 500, false)])
+    await switchRoute('3')
+    expect(loadMetadata(100)).toBe(99)
+    wrapper.unmount()
+  })
+
+  it('暂停再上报 75：等待时只显示播放状态，成功后才提示已保存；结束同理', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    setPlayback(75, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledWith(3, 75, false)
+    expect(await statusText(wrapper)).toBe('已暂停')
+    ack.resolve()
+    await flushPromises()
+    expect(await statusText(wrapper)).toBe('已暂停，进度已保存')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 75, watched: false })
+
+    const failed = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => failed.promise)
+    setPlayback(1000, 1000)
+    mocks.lastPlayer!.emit('video:ended')
+    await flushPromises()
+    expect(await statusText(wrapper)).toBe('本集播放完成')
+    failed.reject(new ApiError(5000, 'save failed'))
+    await flushPromises()
+    expect(await statusText(wrapper)).toBe('本集播放完成')
+    expect(wrapper.find('.progress-error').text()).toBe('save failed')
+
+    mocks.lastPlayer!.emit('video:ended')
+    await flushPromises()
+    expect(await statusText(wrapper)).toBe('本集播放完成，已标记为已看')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 1000, watched: true })
+    wrapper.unmount()
+  })
+
+  it('保存等待期间状态已变为播放中时，迟到成功不覆盖播放状态', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    setPlayback(40, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    mocks.lastPlayer!.emit('video:play')
+    ack.resolve()
+    await flushPromises()
+    expect(await statusText(wrapper)).toBe('播放中')
+    wrapper.unmount()
+  })
+
+  it('主动回拖到 8：新序号覆盖较大的已确认位置，GET 仍返回 75 时恢复 8', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    setPlayback(75, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    const ack8 = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack8.promise)
+    setPlayback(8, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 8, false)
+
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 75, false)])
+    await switchRoute('3')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 8 })
+    expect(loadMetadata()).toBe(8)
+    ack8.resolve()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('保存失败后返回该集仍恢复本地位置；重试成功后以 GET 为准', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    mocks.reportProgress.mockRejectedValueOnce(new ApiError(5000, 'save failed'))
+    setPlayback(30, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(wrapper.find('.progress-error').text()).toBe('save failed')
+    expect(await statusText(wrapper)).toBe('已暂停')
+
+    // 切走时末次保存同样失败
+    mocks.reportProgress.mockRejectedValueOnce(new ApiError(5000, 'save failed'))
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 10, false)])
+    await switchRoute('3')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 30 })
+    expect(loadMetadata()).toBe(30)
+
+    // 重试：再次保存成功（确认本地位置），之后读取以 GET 为准
+    setPlayback(35, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 35, false)
+    expect(await statusText(wrapper)).toBe('已暂停，进度已保存')
+    setPlayback(0.5, 1000)
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 50, false)])
+    await switchRoute('3')
+    expect(loadMetadata()).toBe(50)
+    wrapper.unmount()
+  })
+
+  it('已看不可逆：回看上报 watched=false 与 position=0 都不降级、不抹掉正位置', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    setPlayback(1000, 1000)
+    mocks.lastPlayer!.emit('video:ended')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 1000, true)
+
+    setPlayback(100, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 100, false)
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 100, watched: true })
+
+    setPlayback(0.4, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 0, false)
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 100, watched: true })
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+
+    // 返回该集：GET 读到未看的旧 watched，已确认已看仍取并集；正断点保持 100
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 100, false)])
+    await switchRoute('3')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 100, watched: true })
+    expect(wrapper.find('.watch-state').text()).toBe('已看')
+    expect(loadMetadata()).toBe(100)
+    wrapper.unmount()
+  })
+
+  it('换号：新会话整换账本，旧会话 pending 不带入；旧 ACK 用原 token 且不写新页', async () => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+    const wrapper = mountView()
+    await flushPromises()
+    const ackA = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ackA.promise)
+    setPlayback(75, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 75, false, 'token-A')
+
+    localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 30, false)])
+    await switchRoute('3')
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 30 })
+    expect(loadMetadata()).toBe(30)
+
+    ackA.resolve()
+    await flushPromises()
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 30 })
+    expect(await statusText(wrapper)).toBe('已恢复到 00:30')
+    wrapper.unmount()
+  })
+
+  it('切回 A 的读取在途时换号：旧读结果丢弃，新会话不带入旧 pending、以 GET 为准', async () => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+    const wrapper = mountView()
+    await flushPromises()
+    const ack = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => ack.promise)
+    setPlayback(60, 1000)
+    await switchRoute('7')
+    expect(mocks.reportProgress).toHaveBeenLastCalledWith(3, 60, false, 'token-A')
+
+    const staleRead = deferred<ProgressRow[]>()
+    mocks.getAnimeProgress.mockImplementationOnce(() => staleRead.promise)
+    mocks.route!.params.epId = '3'
+    await nextTick()
+    localStorage.setItem(TOKEN_STORAGE_KEY, 'token-B')
+    await switchRoute('7')
+    mocks.getAnimeProgress.mockResolvedValueOnce([progressRow(3, 20, false)])
+    await switchRoute('3')
+    staleRead.resolve([progressRow(3, 60, false)])
+    ack.resolve()
+    await flushPromises()
+    expect(progressMap(wrapper).get(3)).toMatchObject({ position: 20 })
+    expect(loadMetadata()).toBe(20)
+    expect(mocks.artOptions).toHaveLength(4)
+    wrapper.unmount()
+  })
+
+  it('卸载照常按原 token 串行发出末次快照，不写组件', async () => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, 'token-A')
+    const wrapper = mountView()
+    await flushPromises()
+    const first = deferred<void>()
+    mocks.reportProgress.mockImplementationOnce(() => first.promise)
+    setPlayback(30, 1000)
+    mocks.lastPlayer!.emit('video:pause')
+    await flushPromises()
+    const map = progressMap(wrapper)
+    setPlayback(75, 1000)
+    wrapper.unmount()
+    expect(mocks.reportProgress).toHaveBeenCalledTimes(1)
+    first.resolve()
+    await flushPromises()
+    expect(mocks.reportProgress.mock.calls).toEqual([
+      [3, 30, false, 'token-A'],
+      [3, 75, false, 'token-A'],
+    ])
+    expect(map.size).toBe(0)
   })
 })

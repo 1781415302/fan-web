@@ -13,6 +13,7 @@ import {
 } from '../api/episode'
 import { getAnime, listEpisodes } from '../api/anime'
 import { getAnimeProgress, reportProgress } from '../api/progress'
+import { PlaybackLedger } from '../composables/playbackLedger'
 import { useDownload } from '../composables/useDownload'
 import { useThemeStore } from '../stores/theme'
 import type { Anime, Episode } from '../types/anime'
@@ -66,6 +67,9 @@ let playerSerial = 0
 let unmounted = false
 const confirmedWatchedIds = new Set<number>()
 let reportChain: Promise<void> = Promise.resolve()
+// 本页登录会话的断点账本：自动/暂停/结束/销毁保存入队前记入，GET 前取读取栅栏，
+// 用于在服务端尚未确认最新断点时恢复到本地最新正位置。换号（load 发现会话变化）时整体替换。
+let playbackLedger = new PlaybackLedger()
 
 // 媒体票据有效期 12h（backend mediaTokenTTL），过期后 stream/subtitle 会返回
 // 200+JSON 错误体导致播放中断。以下状态用于在过期前预取新票据并重载播放器。
@@ -168,26 +172,46 @@ function updateProgressState(id: number, position: number, watched: boolean) {
   progressByEpisode.value = next
 }
 
-function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched = false) {
+function queueProgressReport(instance: Artplayer, episode: Episode, forceWatched = false, onSaved?: () => void) {
   const position = Math.max(0, Math.floor(Number.isFinite(instance.currentTime) ? instance.currentTime : 0))
   const duration = Number.isFinite(instance.duration) ? instance.duration : 0
   const watched = forceWatched || (duration > 0 && position / duration >= 0.9)
-  return enqueueProgressReport(episode, position, watched, loadSerial)
+  return enqueueProgressReport(episode, position, watched, loadSerial, onSaved)
 }
 
 // 所有进度保存（含销毁时的最终保存）都经同一串行队列，保证同一集不会乱序覆盖。
 // serial 为发起保存时所属的加载序号：切集/卸载后到达的旧响应不得再写当前页面的 UI 状态。
-function enqueueProgressReport(episode: Episode, position: number, watched: boolean, serial: number) {
+// onSaved 只在本次保存成功且仍属当前加载时调用（用于「已保存」类提示，等待期间不提前显示）。
+function enqueueProgressReport(
+  episode: Episode,
+  position: number,
+  watched: boolean,
+  serial: number,
+  onSaved?: () => void,
+) {
   // 绑定本页加载时的登录会话（与 api 请求拦截器同源）：入队时、发送前都要求当前会话仍是它，
   // 否则丢弃这次保存，不发请求也不写 UI；响应返回后会话已变同样不写 UI（成功/失败一样）。
   const sessionToken = loadedSessionToken
   if (!isLoadedSessionCurrent(sessionToken)) return reportChain
+  // 入队前同步记入当前账本并捕获该实例：响应只结算这一实例，换号后旧 ACK 不会触及新账本；
+  // 按序号结算，旧 ACK 不会卸下同集较新的待确认位置。
+  const ledger = playbackLedger
+  const stamp = ledger.record(sessionToken, episode.id, position, watched)
   reportChain = reportChain
     .catch(() => undefined)
     .then(async () => {
-      if (!isLoadedSessionCurrent(sessionToken)) return
+      if (!isLoadedSessionCurrent(stamp.token)) {
+        ledger.settle(stamp, false)
+        return
+      }
       try {
-        await sendProgress(episode.id, position, watched, sessionToken)
+        try {
+          await sendProgress(stamp.episodeId, stamp.position, stamp.watched, stamp.token)
+        } catch (e: unknown) {
+          ledger.settle(stamp, false)
+          throw e
+        }
+        ledger.settle(stamp, true)
         if (unmounted || !isLoadedSessionCurrent(sessionToken)) return
         // 服务端 watched 只会 0→1：已看上报成功即记为已确认，供之后（可能读到旧库的）加载结果取并集。
         if (watched) confirmedWatchedIds.add(episode.id)
@@ -203,13 +227,15 @@ function enqueueProgressReport(episode: Episode, position: number, watched: bool
         // 服务端 UpsertProgress 的 watched 只会 0→1 不回退；本地覆写时也要取并集，
         // 否则回看（拖回 90% 之前）会错误地把已看状态覆写为未看。
         // 本组件已确认的手动标记同样并入，避免迟到的自动上报把已看降回未看。
+        // position=0 只合并 watched，不抹掉已有正位置（与服务端 0 哨兵一致）。
         const existing = progressByEpisode.value.get(episode.id)
         updateProgressState(
           episode.id,
-          position,
+          position > 0 ? position : (existing?.position ?? 0),
           existing?.watched || watched || confirmedWatchedIds.has(episode.id),
         )
         progressError.value = ''
+        onSaved?.()
       } catch (e: unknown) {
         if (serial !== loadSerial || !isLoadedSessionCurrent(sessionToken)) return
         progressError.value = e instanceof ApiError ? e.message : '播放进度保存失败'
@@ -309,6 +335,7 @@ function destroyPlayer() {
     const duration = Number.isFinite(oldPlayer.duration) ? oldPlayer.duration : 0
     const watched = duration > 0 && currentTime / duration >= 0.9
     // 走串行队列并沿用播放器创建时的加载序号（此时 loadSerial 已递增），按旧集响应处理。
+    // 入队时同步记入旧会话账本（load 在此之后才更新 loadedSessionToken / 替换账本）。
     void enqueueProgressReport(activeEpisode, Math.max(0, Math.floor(currentTime)), watched, playerSerial)
   }
   player = null
@@ -403,7 +430,8 @@ function createSubtitleControl(episode: Episode) {
   }
 }
 
-function createPlayer(episode: Episode) {
+// resumePosition：加载时按账本与 GET 选定的断点，创建时捕获，之后迟到的响应不再触发 seek。
+function createPlayer(episode: Episode, resumePosition: number) {
   if (!playerContainer.value || !anime.value) return
 
   const defaultSubtitle = subtitleTracks.value[0]
@@ -444,7 +472,7 @@ function createPlayer(episode: Episode) {
   instance.on('resize', () => scheduleSubtitleFontSize(instance))
   playerError.value = ''
   progressError.value = ''
-  statusMessage.value = currentProgress.value?.position ? '正在恢复播放位置' : '准备播放'
+  statusMessage.value = resumePosition > 0 ? '正在恢复播放位置' : '准备播放'
 
   instance.on('video:loadedmetadata', () => {
     if (player !== instance) return
@@ -461,12 +489,12 @@ function createPlayer(episode: Episode) {
       if (shouldPlay) void instance.play()
       return
     }
-    const savedPosition = currentProgress.value?.position || 0
-    if (savedPosition > 0 && currentDuration.value > 0) {
-      const resumePosition = Math.min(savedPosition, Math.max(0, currentDuration.value - 1))
-      instance.currentTime = resumePosition
-      currentPosition.value = resumePosition
-      statusMessage.value = `已恢复到 ${formatTime(resumePosition)}`
+    // 只按 duration 夹紧，不再读取此刻的进度状态。
+    if (resumePosition > 0 && currentDuration.value > 0) {
+      const clampedPosition = Math.min(resumePosition, Math.max(0, currentDuration.value - 1))
+      instance.currentTime = clampedPosition
+      currentPosition.value = clampedPosition
+      statusMessage.value = `已恢复到 ${formatTime(clampedPosition)}`
     }
   })
 
@@ -485,16 +513,25 @@ function createPlayer(episode: Episode) {
   instance.on('video:pause', () => {
     if (player !== instance) return
     stopProgressTimer()
-    statusMessage.value = '已暂停，进度已保存'
-    if (activeEpisode) void queueProgressReport(instance, activeEpisode)
+    // 等待保存时只显示播放状态，保存成功后才提示已保存（期间状态已被播放等覆盖则不改）。
+    statusMessage.value = '已暂停'
+    if (activeEpisode) {
+      void queueProgressReport(instance, activeEpisode, false, () => {
+        if (player === instance && statusMessage.value === '已暂停') statusMessage.value = '已暂停，进度已保存'
+      })
+    }
   })
 
   instance.on('video:ended', () => {
     if (player !== instance) return
     stopProgressTimer()
     currentPosition.value = currentDuration.value
-    statusMessage.value = '本集播放完成，已标记为已看'
-    if (activeEpisode) void queueProgressReport(instance, activeEpisode, true)
+    statusMessage.value = '本集播放完成'
+    if (activeEpisode) {
+      void queueProgressReport(instance, activeEpisode, true, () => {
+        if (player === instance && statusMessage.value === '本集播放完成') statusMessage.value = '本集播放完成，已标记为已看'
+      })
+    }
   })
 
   instance.on('video:error', () => {
@@ -552,6 +589,8 @@ async function load() {
     loadedSessionToken = sessionToken
     confirmedWatchedIds.clear()
     markingEpisodeIds.value = new Map()
+    // 新会话整换账本：旧会话的待确认断点不带入；旧发送只结算它们捕获的旧实例。
+    playbackLedger = new PlaybackLedger()
   }
   loading.value = true
   error.value = ''
@@ -564,6 +603,10 @@ async function load() {
     return
   }
 
+  // 先在当前账本上为目标集取读取栅栏，再并发 GET：GET 可能读到尚未落库的旧断点。
+  const ledger = playbackLedger
+  const targetEpisodeId = episodeId.value
+  const readFence = ledger.beginRead(targetEpisodeId)
   try {
     const [currentAnime, currentEpisodes, progressList, availableSubtitleTracks, media] = await Promise.all([
       getAnime(animeId.value),
@@ -580,11 +623,24 @@ async function load() {
     mediaToken.value = media.token
     mediaTokenExpiresAt = new Date(media.expires_at).getTime()
     scheduleMediaTokenRefresh(mediaTokenExpiresAt)
-    progressByEpisode.value = mergeConfirmedWatched(
+    const loadedProgress = mergeConfirmedWatched(
       new Map(progressList.map((progress) => [progress.episode_id, progress])),
       currentEpisodes,
     )
-    const selectedEpisode = currentEpisodes.find((episode) => episode.id === episodeId.value)
+    const selectedEpisode = currentEpisodes.find((episode) => episode.id === targetEpisodeId)
+    // 仅本次选中集按账本选断点（其他集以 GET 为准）；采用本地位置时同步到列表行，watched 仍取 GET 与已确认并集。
+    const remoteProgress = selectedEpisode ? loadedProgress.get(selectedEpisode.id) : undefined
+    const remotePosition = remoteProgress?.position ?? 0
+    const resumePosition = selectedEpisode ? ledger.resume(selectedEpisode.id, readFence, remotePosition) : remotePosition
+    if (selectedEpisode && resumePosition !== remotePosition) {
+      loadedProgress.set(selectedEpisode.id, {
+        episode_id: selectedEpisode.id,
+        position: resumePosition,
+        watched: remoteProgress?.watched ?? false,
+        updated_at: remoteProgress?.updated_at ?? new Date().toISOString(),
+      })
+    }
+    progressByEpisode.value = loadedProgress
     if (!selectedEpisode) {
       error.value = currentEpisodes.length ? '集数不存在' : '暂无可播放集数，请先扫描视频文件'
       loading.value = false
@@ -594,7 +650,7 @@ async function load() {
     loading.value = false
     await nextTick()
     if (serial !== loadSerial) return
-    createPlayer(selectedEpisode)
+    createPlayer(selectedEpisode, resumePosition)
   } catch (e: unknown) {
     if (serial !== loadSerial) return
     error.value = e instanceof ApiError ? e.message : '加载观看页失败'
