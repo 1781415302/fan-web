@@ -245,6 +245,7 @@ void main() {
   _skipSeekWiringTests();
   _manualWatchedTests();
   _episodePickerTests();
+  _fwpTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -272,6 +273,10 @@ class _FakeNativePlayer implements mk.Player {
   Completer<void>? seekGate;
   // 默认关闭：开启后下一次 seek 在 gate 完成后抛错（仅生效一次）。
   bool failNextSeek = false;
+  // 每次 open 的媒体（地址与起播位置）。
+  final List<mk.Media> opened = <mk.Media>[];
+  // 开启后 seek 不改变实际位置（模拟起播定位确认失败的流）。
+  bool ignoreSeeks = false;
 
   bool _playing = false;
   Duration _position = Duration.zero;
@@ -323,6 +328,9 @@ class _FakeNativePlayer implements mk.Player {
   @override
   Future<void> open(mk.Playable playable, {bool play = true}) async {
     openCount++;
+    if (playable is mk.Media) {
+      opened.add(playable);
+    }
     final gate = openGate;
     if (gate != null) {
       await gate.future;
@@ -363,6 +371,9 @@ class _FakeNativePlayer implements mk.Player {
     }
     if (shouldFail) {
       throw StateError('seek failed');
+    }
+    if (ignoreSeeks) {
+      return;
     }
     _position = duration;
   }
@@ -410,6 +421,10 @@ class _FakeMediaApi extends MediaApi {
   final List<int> requestedEpisodeIds = <int>[];
   Completer<void>? fetchGate;
   Object? fetchError;
+  // 依次消费的一次性取票失败。
+  final List<Object> nextErrors = <Object>[];
+  // 票据有效期；默认 30 秒（不满足预读缓存的 5 分钟剩余要求）。
+  Duration tokenLifetime = const Duration(seconds: 30);
 
   @override
   Future<MediaTokenResult> fetchMediaToken(int episodeId) async {
@@ -423,13 +438,13 @@ class _FakeMediaApi extends MediaApi {
     if (error != null) {
       throw error;
     }
-    // 30 秒内过期：播放器 error 时走临近过期刷新与 15 秒守卫路径。
+    if (nextErrors.isNotEmpty) {
+      throw nextErrors.removeAt(0);
+    }
+    // 默认 30 秒内过期：播放器 error 时走临近过期刷新与 15 秒守卫路径。
     return MediaTokenResult(
       token: 'media-$fetchCount',
-      expiresAt: DateTime.now()
-          .add(const Duration(seconds: 30))
-          .toUtc()
-          .toIso8601String(),
+      expiresAt: DateTime.now().add(tokenLifetime).toUtc().toIso8601String(),
     );
   }
 }
@@ -458,8 +473,72 @@ class _NoDownloadNotifier extends DownloadNotifier {
   @override
   Map<DownloadKey, DownloadTaskState> build() => const {};
 
+  // 已完成的恢复 Future 与空目录（5.7：3P 的替身提供）。
+  @override
+  Future<void> get ready => Future<void>.value();
+
   @override
   String? localFilePath(String serverUrl, int episodeId) => null;
+
+  @override
+  List<Episode> localEpisodes(String serverUrl, int animeId) =>
+      const <Episode>[];
+}
+
+/// 下载替身：已完成 ready（可挂起）与给定的本地文件 / 本地集数目录。
+class _LocalDownloadNotifier extends _NoDownloadNotifier {
+  _LocalDownloadNotifier(this.files, [this.episodes = const <Episode>[]]);
+
+  final Map<int, String> files;
+  final List<Episode> episodes;
+
+  @override
+  String? localFilePath(String serverUrl, int episodeId) =>
+      serverUrl == _serverUrl ? files[episodeId] : null;
+
+  @override
+  List<Episode> localEpisodes(String serverUrl, int animeId) => [
+    for (final episode in episodes)
+      if (serverUrl == _serverUrl &&
+          episode.animeId == animeId &&
+          files.containsKey(episode.id))
+        episode,
+  ];
+}
+
+/// 可挂起 / 注入失败的 SharedPreferences 包装（只实现生产路径用到的方法）。
+class _GatedPrefs implements SharedPreferences {
+  _GatedPrefs(this.inner);
+
+  final SharedPreferences inner;
+  // 非空时 setString 挂起到 gate 完成。
+  Completer<void>? setGate;
+  // 开启后下一次 setString 返回 false（仅生效一次）。
+  bool failNextSet = false;
+  int setCount = 0;
+
+  @override
+  String? getString(String key) => inner.getString(key);
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    setCount++;
+    final gate = setGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    if (failNextSet) {
+      failNextSet = false;
+      return false;
+    }
+    return inner.setString(key, value);
+  }
+
+  @override
+  Future<bool> remove(String key) => inner.remove(key);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Natives {
@@ -467,8 +546,22 @@ class _Natives {
     FakeAnimeApi? animeApi,
     FakeProgressApi? progressApi,
     this.apiServerUrl = 'http://127.0.0.1:8080',
+    this.downloads,
+    this.initialPrefs = const <String, Object>{},
+    this.gatePrefs = false,
+    this.onPlayerCreated,
   }) : animeApi = animeApi ?? FakeAnimeApi(),
        progressApi = progressApi ?? _SessionProgressApi();
+
+  // 非空时替换默认的空下载目录。
+  final DownloadNotifier Function()? downloads;
+  // SharedPreferences 初始值（预置 pending / 确认缓存）。
+  final Map<String, Object> initialPrefs;
+  // 开启后以 _GatedPrefs 包装，可挂起或注入存储失败。
+  final bool gatePrefs;
+  // 新原生播放器创建时回调（起播前配置替身行为）。
+  final void Function(_FakeNativePlayer player)? onPlayerCreated;
+  _GatedPrefs? gatedPrefs;
 
   final List<_FakeNativePlayer> players = <_FakeNativePlayer>[];
   final _FakeMediaApi mediaApi = _FakeMediaApi();
@@ -480,21 +573,30 @@ class _Natives {
   late _MutableAuthNotifier authNotifier;
 
   Future<List<Override>> overrides() async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues(initialPrefs);
     prefs = await SharedPreferences.getInstance();
+    final SharedPreferences effectivePrefs = gatePrefs
+        ? (gatedPrefs = _GatedPrefs(prefs))
+        : prefs;
     return [
-      sharedPreferencesProvider.overrideWithValue(prefs),
-      apiClientProvider.overrideWithValue(ApiClient()..configure(apiServerUrl)),
+      sharedPreferencesProvider.overrideWithValue(effectivePrefs),
+      // 与固定 AuthState 同步配置地址与票据；apiServerUrl 可故意错配。
+      apiClientProvider.overrideWithValue(
+        ApiClient()
+          ..configure(apiServerUrl)
+          ..setToken(userAuthState().token),
+      ),
       authProvider.overrideWith(
         () => authNotifier = _MutableAuthNotifier(userAuthState()),
       ),
       animeApiProvider.overrideWithValue(animeApi),
       progressApiProvider.overrideWithValue(progressApi),
       mediaApiProvider.overrideWithValue(mediaApi),
-      downloadProvider.overrideWith(_NoDownloadNotifier.new),
+      downloadProvider.overrideWith(downloads ?? _NoDownloadNotifier.new),
       playerEngineFactoryProvider.overrideWithValue(() {
         final player = _FakeNativePlayer();
         players.add(player);
+        onPlayerCreated?.call(player);
         return (player: player, videoController: _FakeVideoController(player));
       }),
     ];
@@ -1356,7 +1458,18 @@ const _otherUser = User(
 class _MutableAuthNotifier extends FixedAuthNotifier {
   _MutableAuthNotifier(super.fixed);
 
-  void setAuth(AuthState next) => state = next;
+  /// 切号时显式联动全局 ApiClient 的地址与票据（与生产 AuthNotifier 一致）。
+  void setAuth(AuthState next) {
+    final client = ref.read(apiClientProvider);
+    final serverUrl = next.serverUrl;
+    if (serverUrl != null && serverUrl.isNotEmpty) {
+      client.configure(serverUrl);
+    }
+    client.setToken(
+      next.status == AuthStatus.authenticated ? next.token : null,
+    );
+    state = next;
+  }
 }
 
 typedef _ReportCall = ({
@@ -1376,15 +1489,33 @@ class _ScriptedProgressApi extends _SessionProgressApi {
   final List<Object> manualErrors = <Object>[];
   // 自动上报（正位置）统一失败，模拟离线。
   Object? autoReportError;
+  // 非空时自动上报（正位置）挂起到 gate 完成（ACK 挂起）。
+  Completer<void>? autoGate;
+  // 远端断点（秒），缺省 0。
+  final Map<int, int> remotePositions = <int, int>{};
+  // 非空时进度 GET 挂起到 gate 完成。
+  Completer<void>? progressGate;
+  // 进度 GET 统一失败（离线）。
+  Object? progressError;
+  int getCount = 0;
 
   List<_ReportCall> get manualReports =>
       reports.where((call) => call.position == 0).toList(growable: false);
 
   @override
   Future<EpisodeProgress> getEpisodeProgress(int episodeId) async {
+    getCount++;
+    final gate = progressGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final error = progressError;
+    if (error != null) {
+      throw error;
+    }
     return EpisodeProgress(
       episodeId: episodeId,
-      position: 0,
+      position: remotePositions[episodeId] ?? 0,
       watched: watchedEpisodes.contains(episodeId),
       updatedAt: '',
     );
@@ -1412,6 +1543,10 @@ class _ScriptedProgressApi extends _SessionProgressApi {
         throw manualErrors.removeAt(0);
       }
       return;
+    }
+    final autoGateFuture = autoGate?.future;
+    if (autoGateFuture != null) {
+      await autoGateFuture;
     }
     final error = autoReportError;
     if (error != null) {
@@ -1500,6 +1635,7 @@ PlayerConfig _routeConfig(
   int episodeId, {
   required int episodeNumber,
   int userId = 2,
+  bool localOnly = false,
 }) => PlayerConfig(
   animeId: 1,
   episodeId: episodeId,
@@ -1508,6 +1644,7 @@ PlayerConfig _routeConfig(
   token: 'tok',
   animeTitle: '番剧',
   episodeNumber: episodeNumber,
+  localOnly: localOnly,
 );
 
 /// 模拟详情页 / 继续看：await pushNamed('watch') 返回后才刷新。
@@ -1525,7 +1662,11 @@ class _EntryPageState extends State<_EntryPage> {
     await context.pushNamed(
       'watch',
       pathParameters: const {'id': '1', 'epId': '100'},
-      extra: const PlayerLaunchInfo(animeTitle: '番剧', episodeNumber: 1),
+      extra: PlayerLaunchInfo(
+        animeTitle: '番剧',
+        episodeNumber: 1,
+        localOnly: widget.harness.localOnly,
+      ),
     );
     if (mounted) {
       widget.harness.refreshCount++;
@@ -1547,10 +1688,12 @@ class _EntryPageState extends State<_EntryPage> {
 }
 
 class _RouteHarness {
-  _RouteHarness(this.tester, this.natives);
+  _RouteHarness(this.tester, this.natives, {this.localOnly = false});
 
   final WidgetTester tester;
   final _Natives natives;
+  // 模拟下载页进入（PlayerLaunchInfo.localOnly）。
+  final bool localOnly;
   late final GoRouter router;
   int refreshCount = 0;
 
@@ -1576,6 +1719,8 @@ Future<_RouteHarness> _mountWatchRoute(
   _Natives? natives,
   Size size = const Size(360, 640),
   double textScale = 1,
+  bool localOnly = false,
+  bool expectPlaying = true,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -1587,6 +1732,7 @@ Future<_RouteHarness> _mountWatchRoute(
           animeApi: _pickerAnimeApi(),
           progressApi: _ScriptedProgressApi(),
         ),
+    localOnly: localOnly,
   );
   final router = GoRouter(
     initialLocation: '/',
@@ -1607,6 +1753,7 @@ Future<_RouteHarness> _mountWatchRoute(
             episodeId: int.parse(state.pathParameters['epId']!),
             animeTitle: launch?.animeTitle,
             episodeNumber: launch?.episodeNumber,
+            localOnly: launch?.localOnly ?? false,
           );
         },
       ),
@@ -1633,9 +1780,13 @@ Future<_RouteHarness> _mountWatchRoute(
   await _settleIo(tester, 20);
   expect(find.byType(PlayerScreen), findsOneWidget);
   expect(harness.natives.players, hasLength(1));
-  final state = harness.stateOf(_routeConfig(100, episodeNumber: 1));
-  expect(state.isPlaying, isTrue);
-  expect(state.isLoading, isFalse);
+  if (expectPlaying) {
+    final state = harness.stateOf(
+      _routeConfig(100, episodeNumber: 1, localOnly: localOnly),
+    );
+    expect(state.isPlaying, isTrue);
+    expect(state.isLoading, isFalse);
+  }
   return harness;
 }
 
@@ -1668,8 +1819,15 @@ double _controlsOpacity(WidgetTester tester) => tester
     .opacity;
 
 /// 当前 outbox 中的记录（progress_outbox_v1 原样解码）。
-List<Map<String, dynamic>> _outboxRecords(_Natives natives) {
-  final raw = natives.prefs.getString('progress_outbox_v1');
+List<Map<String, dynamic>> _outboxRecords(_Natives natives) =>
+    _storeRecords(natives, 'progress_outbox_v1');
+
+/// 当前确认断点缓存（fan_web_resume_v1 原样解码）。
+List<Map<String, dynamic>> _resumeRecords(_Natives natives) =>
+    _storeRecords(natives, 'fan_web_resume_v1');
+
+List<Map<String, dynamic>> _storeRecords(_Natives natives, String key) {
+  final raw = natives.prefs.getString(key);
   if (raw == null || raw.isEmpty) {
     return const [];
   }
@@ -1851,10 +2009,9 @@ void _manualWatchedTests() {
       await _settleIo(tester, 2);
       await harness.container.read(playerProvider(config).notifier).pause();
       await _settleIo(tester);
-      expect(
-        progress.reports.where((call) => call.position == 10 && !call.watched),
-        isNotEmpty,
-      );
+      // 3P：自动上报经发件箱 persist，watched 与确认缓存取或（契约 4.9/5.6），
+      // 故补报为 (10,true)；这里只断言正断点已补报且界面已看不降级。
+      expect(progress.reports.where((call) => call.position == 10), isNotEmpty);
       expect(harness.stateOf(config).isWatched, isTrue);
       expect(progress.manualReports, isEmpty);
 
@@ -1963,15 +2120,30 @@ void _manualWatchedTests() {
       await _settleIo(tester, 20);
       expect(harness.natives.players, hasLength(3));
       final userTwo = _routeConfig(100, episodeNumber: 1);
-      expect(harness.stateOf(userTwo).isWatched, isFalse);
+      // 3P：用户 2 自己的确认缓存含已看（初次进入时服务端确认），按 C9 取并集。
+      expect(harness.stateOf(userTwo).isWatched, isTrue);
+      final userTwoResume = _resumeRecords(
+        harness.natives,
+      ).where((r) => r['user_id'] == 2).toList();
 
       progress.manualGate!.complete();
       await _settleIo(tester);
       expect(tester.takeException(), isNull);
       final state = harness.stateOf(userTwo);
-      expect(state.isWatched, isFalse);
+      expect(state.isWatched, isTrue);
       expect(state.isMarkingWatched, isFalse);
-      expect(find.byTooltip('标为已看完'), findsOneWidget);
+      expect(find.byTooltip('已看完'), findsOneWidget);
+      // 迟到 ACK 不写本地：用户 2 的确认缓存不变，用户 3 的缓存没有合并已看。
+      expect(
+        _resumeRecords(harness.natives).where((r) => r['user_id'] == 2),
+        userTwoResume,
+      );
+      expect(
+        _resumeRecords(
+          harness.natives,
+        ).where((r) => r['user_id'] == 3 && r['watched'] == true),
+        isEmpty,
+      );
       expect(progress.manualReports, [
         (episodeId: 100, position: 0, watched: true, token: 'tok3'),
       ]);
@@ -1981,10 +2153,7 @@ void _manualWatchedTests() {
 
     testWidgets('全局 ApiClient 指向其它服务器：身份不匹配不发请求', (tester) async {
       final progress = _ScriptedProgressApi();
-      final natives = _Natives(
-        progressApi: progress,
-        apiServerUrl: 'http://10.0.0.9:8080',
-      );
+      final natives = _Natives(progressApi: progress);
       final container = ProviderContainer(overrides: await natives.overrides());
       final subscription = container.listen<PlayerState>(
         playerProvider(_configFor(7)),
@@ -1992,6 +2161,8 @@ void _manualWatchedTests() {
       );
       await _settleIo(tester);
       final notifier = container.read(playerProvider(_configFor(7)).notifier);
+      // 3P（5.8.5）：先以匹配身份完成初始化，再把全局 ApiClient 改指其它服务器。
+      container.read(apiClientProvider).configure('http://10.0.0.9:8080');
       expect(subscription.read().canMarkWatched, isTrue);
 
       await notifier.markCurrentEpisodeWatched();
@@ -2428,6 +2599,696 @@ void _episodePickerTests() {
         expect(find.byTooltip('已看完'), findsOneWidget, reason: '$size');
         await harness.unmount();
       }
+    });
+  });
+}
+
+/// 预置进度存储（progress_outbox_v1 / fan_web_resume_v1）的 JSON：集 ID → (位置, 已看)。
+String _progressStoreJson(Map<int, (int, bool)> entries, {int userId = 2}) {
+  return jsonEncode({
+    for (final entry in entries.entries)
+      '$_serverUrl|$userId|' + entry.key.toString(): {
+        'server_url': _serverUrl,
+        'user_id': userId,
+        'episode_id': entry.key,
+        'position': entry.value.$1,
+        'watched': entry.value.$2,
+        'updated_at': '2026-12-14T00:00:00.000Z',
+      },
+  });
+}
+
+/// 同时推进假时钟与真实时间：异步存储在 runAsync 中恢复后创建的计时器属于真实区。
+Future<void> _elapse(WidgetTester tester, Duration duration) async {
+  const step = Duration(milliseconds: 100);
+  for (var spent = Duration.zero; spent < duration; spent += step) {
+    await tester.runAsync(() => Future<void>.delayed(step));
+    await tester.pump(step);
+  }
+  await _settleIo(tester);
+}
+
+DioException _offline(String path) => DioException(
+  requestOptions: RequestOptions(path: path),
+  type: DioExceptionType.connectionError,
+);
+
+const _localEpisodes = <Episode>[
+  Episode(
+    id: 100,
+    animeId: 1,
+    epNumber: 1,
+    title: '',
+    filePath: '100.mkv',
+    duration: 0,
+  ),
+  Episode(
+    id: 105,
+    animeId: 1,
+    epNumber: 5,
+    title: '',
+    filePath: '105.mkv',
+    duration: 0,
+  ),
+  Episode(
+    id: 122,
+    animeId: 1,
+    epNumber: 8,
+    title: '',
+    filePath: '122.mkv',
+    duration: 0,
+  ),
+];
+
+/// 把当前集推进到 80% 以上（时长 24 分钟、位置 20 分钟）。
+Future<void> _reachEightyPercent(
+  WidgetTester tester,
+  _FakeNativePlayer player,
+) async {
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(const Duration(minutes: 20));
+  await _settleIo(tester);
+}
+
+void _fwpTests() {
+  group('FWP 播放本地优先、换集门闩与预读', () {
+    testWidgets('初始就错服：零票据、零进度请求、不打开媒体、不写本地', (tester) async {
+      final progress = _ScriptedProgressApi();
+      final natives = _Natives(
+        progressApi: progress,
+        apiServerUrl: 'http://10.0.0.9:8080',
+      );
+      final container = ProviderContainer(overrides: await natives.overrides());
+      final subscription = container.listen<PlayerState>(
+        playerProvider(_configFor(7)),
+        (_, _) {},
+      );
+      await _settleIo(tester);
+      expect(natives.mediaApi.fetchCount, 0);
+      expect(progress.getCount, 0);
+      expect(progress.reports, isEmpty);
+      expect(natives.players.single.openCount, 0);
+      expect(subscription.read().error, isNotNull);
+      expect(subscription.read().isLoading, isFalse);
+      expect(_outboxRecords(natives), isEmpty);
+      expect(_resumeRecords(natives), isEmpty);
+
+      await _disposeWhileMounted(
+        tester,
+        container.read(playerProvider(_configFor(7)).notifier),
+      );
+      subscription.close();
+      container.dispose();
+      await _settleIo(tester);
+    });
+
+    testWidgets(
+      '离线 720 秒重开：本地文件 + pending 立即本地起播；恢复前 8 秒瞬态不写；主动回拖 8 秒后下次从 8 秒起',
+      (tester) async {
+        final progress = _ScriptedProgressApi()
+          ..autoReportError = _offline('progress/100')
+          ..progressError = _offline('progress/100');
+        final natives = _Natives(
+          animeApi: _pickerAnimeApi(),
+          progressApi: progress,
+          downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+          initialPrefs: {
+            'progress_outbox_v1': _progressStoreJson({100: (720, false)}),
+          },
+        );
+        natives.mediaApi.fetchError = _offline('episodes/100/media-token');
+        final harness = await _mountWatchRoute(
+          tester,
+          natives: natives,
+          expectPlaying: false,
+        );
+        final config = _routeConfig(100, episodeNumber: 1);
+        final player = natives.players.single;
+        expect(player.opened.single.uri, '/dl/100.mkv');
+        expect(player.opened.single.start, const Duration(seconds: 720));
+        // 不等网络：无票据、无远端断点读取。
+        expect(natives.mediaApi.fetchCount, 0);
+        expect(progress.getCount, 0);
+        expect(harness.stateOf(config).isRestoring, isTrue);
+
+        // 恢复确认前的瞬态 8 秒与暂停：不写本地，pending 仍为 720。
+        player.setPosition(const Duration(seconds: 8));
+        await _settleIo(tester, 2);
+        final notifier = harness.container.read(
+          playerProvider(config).notifier,
+        );
+        await notifier.pause();
+        await _settleIo(tester);
+        expect(_outboxRecords(natives).single['position'], 720);
+
+        player.setPosition(const Duration(seconds: 720));
+        await _settleIo(tester);
+        expect(harness.stateOf(config).isRestoring, isFalse);
+        expect(_outboxRecords(natives).single['position'], 720);
+
+        // 主动回拖到 8 秒并暂停：允许写 8。
+        await notifier.seek(const Duration(seconds: 8));
+        await notifier.pause();
+        await _settleIo(tester);
+        expect(_outboxRecords(natives).single['position'], 8);
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byTooltip('退出播放器'));
+        await _settleIo(tester, 60);
+        expect(find.byType(PlayerScreen), findsNothing);
+        await tester.tap(find.byKey(const Key('open-player')));
+        await _settleIo(tester, 20);
+        expect(natives.players, hasLength(2));
+        final reopened = natives.players.last;
+        expect(reopened.opened.single.uri, '/dl/100.mkv');
+        expect(reopened.opened.single.start, const Duration(seconds: 8));
+        reopened.setPosition(const Duration(seconds: 8));
+        await _settleIo(tester);
+        expect(harness.stateOf(config).isRestoring, isFalse);
+        expect(natives.mediaApi.fetchCount, 0);
+
+        await harness.unmount();
+      },
+    );
+
+    testWidgets('首播 0：无历史不 seek、不恢复；立即暂停不写 0 秒', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = harness.natives.players.single;
+      expect(player.opened.single.start, isNull);
+      expect(player.seeks, isEmpty);
+      expect(harness.stateOf(config).isRestoring, isFalse);
+
+      await harness.container.read(playerProvider(config).notifier).pause();
+      await _settleIo(tester);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('断点确认失败：从头播并提示；短暂停不写，主动 seek 失败不解锁，成功后才写', (tester) async {
+      // 自动补报离线：落盘记录留在 pending，便于观察是否写入。
+      final progress = _ScriptedProgressApi()
+        ..remotePositions[100] = 300
+        ..autoReportError = _offline('progress/100');
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        onPlayerCreated: (player) => player.ignoreSeeks = true,
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.single;
+      expect(player.opened.single.start, const Duration(seconds: 300));
+      // 4s 起播定位等待 + 3 轮 seek 兜底（各 1.2s）。
+      await _elapse(tester, const Duration(seconds: 8));
+      final state = harness.stateOf(config);
+      expect(state.isRestoring, isFalse);
+      expect(state.isPlaying, isTrue);
+      expect(state.savedPosition, 300);
+      expect(find.text('断点恢复失败，已从头播放'), findsWidgets);
+
+      final notifier = harness.container.read(playerProvider(config).notifier);
+      player.setPosition(const Duration(seconds: 30));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_outboxRecords(natives), isEmpty);
+
+      player.failNextSeek = true;
+      await notifier.seek(const Duration(seconds: 50));
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_outboxRecords(natives), isEmpty);
+      expect(progress.reports.where((c) => c.position > 0), isEmpty);
+
+      await notifier.seek(const Duration(seconds: 60));
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(_outboxRecords(natives).single['position'], 60);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('本地文件在线无 pending：远端断点最多等 800ms 后用缓存起播，迟到结果不二次 seek', (
+      tester,
+    ) async {
+      final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+        initialPrefs: {
+          'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+        },
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.single;
+      expect(progress.getCount, 1);
+      expect(player.openCount, 0);
+
+      await _elapse(tester, const Duration(milliseconds: 900));
+      expect(player.opened.single.uri, '/dl/100.mkv');
+      expect(player.opened.single.start, const Duration(seconds: 200));
+      player.setPosition(const Duration(seconds: 200));
+      await _settleIo(tester);
+      expect(harness.stateOf(config).isRestoring, isFalse);
+      expect(harness.stateOf(config).isPlaying, isTrue);
+
+      progress.remotePositions[100] = 500;
+      progress.watchedEpisodes.add(100);
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(player.openCount, 1);
+      expect(player.seeks, isNot(contains(const Duration(seconds: 500))));
+      expect(harness.stateOf(config).position, const Duration(seconds: 200));
+      // 迟到记录只按 C9 更新确认缓存与已看。
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(_resumeRecords(natives).single['position'], 500);
+      expect(natives.mediaApi.fetchCount, 0);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('流媒体：票据与进度并行请求，进度超过 2s 回缓存起播', (tester) async {
+      final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        initialPrefs: {
+          'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+        },
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.single;
+      // 票据已与进度同时发出，媒体尚未打开。
+      expect(natives.mediaApi.fetchCount, 1);
+      expect(progress.getCount, 1);
+      expect(player.openCount, 0);
+
+      expect(player.openCount, 0);
+      await _elapse(tester, const Duration(milliseconds: 2100));
+      expect(player.opened.single.start, const Duration(seconds: 200));
+      expect(player.opened.single.uri, contains('media_token=media-1'));
+      player.setPosition(const Duration(seconds: 200));
+      await _settleIo(tester);
+      expect(harness.stateOf(config).isPlaying, isTrue);
+
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+      expect(player.openCount, 1);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('ACK 挂起：持久化成功即换集，不等 HTTP；ACK 到达后清对应 pending', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final progress = harness.natives.progressApi as _ScriptedProgressApi;
+      final player = harness.natives.players.single;
+      progress.autoGate = Completer<void>();
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 100));
+      await _settleIo(tester, 2);
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 100),
+        isNotEmpty,
+      );
+      expect(
+        _outboxRecords(
+          harness.natives,
+        ).where((r) => r['episode_id'] == 100 && r['position'] == 100),
+        hasLength(1),
+      );
+
+      progress.autoGate!.complete();
+      progress.autoGate = null;
+      await _settleIo(tester);
+      expect(
+        _outboxRecords(harness.natives).where((r) => r['episode_id'] == 100),
+        isEmpty,
+      );
+      expect(find.text('番剧  第5话'), findsOneWidget);
+
+      await harness.unmount();
+    });
+
+    testWidgets('原生暂停挂起：落盘已先完成，原集保留直到暂停成功才换集', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final player = harness.natives.players.single;
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 100));
+      await _settleIo(tester, 2);
+      player.pauseGate = Completer<void>();
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester);
+      expect(player.pauseCount, 1);
+      expect(harness.natives.players, hasLength(1));
+      expect(find.text('番剧  第1话'), findsOneWidget);
+      // 暂停仍挂起时 100 秒已落盘（并已由后台补报确认进入确认缓存）。
+      expect(
+        [
+          ..._outboxRecords(harness.natives),
+          ..._resumeRecords(harness.natives),
+        ].where((r) => r['episode_id'] == 100 && r['position'] == 100),
+        isNotEmpty,
+      );
+
+      player.pauseGate!.complete();
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+
+      await harness.unmount();
+    });
+
+    testWidgets('存储挂起：换集等待落盘；落盘失败保留原集、释放门闩并提示', (tester) async {
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: _ScriptedProgressApi(),
+        gatePrefs: true,
+      );
+      final harness = await _mountWatchRoute(tester, natives: natives);
+      final prefs = natives.gatedPrefs!;
+      final player = natives.players.single;
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 100));
+      await _settleIo(tester, 2);
+      prefs.setGate = Completer<void>();
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester);
+      expect(player.pauseCount, 1);
+      expect(harness.natives.players, hasLength(1));
+      expect(find.text('番剧  第1话'), findsOneWidget);
+
+      final gate = prefs.setGate!;
+      prefs.setGate = null;
+      gate.complete();
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(harness.natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+
+      final second = natives.players.last;
+      second.durationController.add(const Duration(minutes: 24));
+      second.setPosition(const Duration(seconds: 200));
+      await _settleIo(tester, 2);
+      prefs.failNextSet = true;
+      await tester.tap(find.byTooltip('上一集'));
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('切换失败，请重试'), findsWidgets);
+      expect(harness.natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+      expect(_iconButtonWithTooltip(tester, '上一集').onPressed, isNotNull);
+      expect(
+        _outboxRecords(natives).where((r) => r['episode_id'] == 105),
+        isEmpty,
+      );
+
+      await harness.unmount();
+    });
+
+    testWidgets('手动标记成功：只合并确认缓存的已看，不创建待发', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      await tester.tap(find.byKey(const Key('player-mark-watched')));
+      await _settleIo(tester);
+      expect(find.byTooltip('已看完'), findsOneWidget);
+      expect(
+        _resumeRecords(
+          harness.natives,
+        ).where((r) => r['episode_id'] == 100 && r['watched'] == true),
+        hasLength(1),
+      );
+      expect(_outboxRecords(harness.natives), isEmpty);
+
+      await harness.unmount();
+    });
+
+    testWidgets('离线列表断网起播：localOnly 只查下载索引，不取票、不读远端、不调在线集数', (tester) async {
+      final animeApi = _pickerAnimeApi()
+        ..listEpisodesErrors.add(_offline('animes/1/episodes'));
+      final progress = _ScriptedProgressApi()
+        ..progressError = _offline('progress/100')
+        ..autoReportError = _offline('progress/100');
+      final natives = _Natives(
+        animeApi: animeApi,
+        progressApi: progress,
+        downloads: () => _LocalDownloadNotifier({
+          100: '/dl/100.mkv',
+          122: '/dl/122.mkv',
+        }, _localEpisodes),
+      );
+      natives.mediaApi.fetchError = _offline('episodes/100/media-token');
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        localOnly: true,
+      );
+      final player = natives.players.single;
+      expect(player.opened.single.uri, '/dl/100.mkv');
+      expect(animeApi.listEpisodesCount, 0);
+      expect(progress.getCount, 0);
+      expect(natives.mediaApi.fetchCount, 0);
+
+      await _openPicker(tester);
+      expect(
+        find.byKey(const Key('player-episode-option-100')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('player-episode-option-122')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('player-episode-option-105')), findsNothing);
+      await tester.tap(find.byTooltip('刷新集数'));
+      await _settleIo(tester);
+      expect(animeApi.listEpisodesCount, 0);
+      await tester.tap(find.byTooltip('关闭'));
+      await _settleIo(tester, 30);
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.players, hasLength(2));
+      expect(natives.players.last.opened.single.uri, '/dl/122.mkv');
+      expect(find.text('番剧  第8话'), findsOneWidget);
+      expect(
+        harness
+            .stateOf(_routeConfig(122, episodeNumber: 8, localOnly: true))
+            .isPlaying,
+        isTrue,
+      );
+      expect(natives.mediaApi.fetchCount, 0);
+      expect(progress.getCount, 0);
+      expect(animeApi.listEpisodesCount, 0);
+
+      await harness.unmount();
+    });
+
+    testWidgets('localOnly 缺文件：明确提示，不改播网络、不发请求', (tester) async {
+      final progress = _ScriptedProgressApi();
+      final natives = _Natives(progressApi: progress);
+      final container = ProviderContainer(overrides: await natives.overrides());
+      const config = PlayerConfig(
+        animeId: 1,
+        episodeId: 7,
+        userId: 2,
+        serverUrl: _serverUrl,
+        token: 'tok',
+        localOnly: true,
+      );
+      final subscription = container.listen<PlayerState>(
+        playerProvider(config),
+        (_, _) {},
+      );
+      await _settleIo(tester);
+      expect(subscription.read().error, '本地文件不存在，请在下载页重新下载');
+      expect(subscription.read().isLoading, isFalse);
+      expect(natives.mediaApi.fetchCount, 0);
+      expect(progress.getCount, 0);
+      expect(natives.players.single.openCount, 0);
+
+      await _disposeWhileMounted(
+        tester,
+        container.read(playerProvider(config).notifier),
+      );
+      subscription.close();
+      container.dispose();
+      await _settleIo(tester);
+    });
+
+    testWidgets('预取命中：首次到 80% 只预取下一集一次，切到目标集复用票据不再回源', (tester) async {
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: _ScriptedProgressApi(),
+      );
+      natives.mediaApi.tokenLifetime = const Duration(hours: 1);
+      final harness = await _mountWatchRoute(tester, natives: natives);
+      final player = natives.players.single;
+      player.setPosition(const Duration(minutes: 18));
+      await _settleIo(tester);
+      expect(natives.mediaApi.requestedEpisodeIds, [100]);
+
+      await _reachEightyPercent(tester, player);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+      player.setPosition(const Duration(minutes: 21));
+      await _settleIo(tester);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.players, hasLength(2));
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+      expect(
+        natives.players.last.opened.single.uri,
+        contains('/api/episodes/105/stream?media_token=media-2'),
+      );
+      expect(
+        harness.stateOf(_routeConfig(105, episodeNumber: 5)).isPlaying,
+        isTrue,
+      );
+
+      await harness.unmount();
+    });
+
+    testWidgets('预取过期：剩余不足 5 分钟不存，切集重新取票', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final natives = harness.natives;
+      await _reachEightyPercent(tester, natives.players.single);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105, 105]);
+      expect(
+        natives.players.last.opened.single.uri,
+        contains('media_token=media-3'),
+      );
+
+      await harness.unmount();
+    });
+
+    testWidgets('预取失败：清槽不重试，切集回源一次并正常起播', (tester) async {
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: _ScriptedProgressApi(),
+      );
+      natives.mediaApi.tokenLifetime = const Duration(hours: 1);
+      final harness = await _mountWatchRoute(tester, natives: natives);
+      natives.mediaApi.nextErrors.add(const ApiException(9999, '服务器错误'));
+      final player = natives.players.single;
+      await _reachEightyPercent(tester, player);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+      player.setPosition(const Duration(minutes: 22));
+      await _settleIo(tester);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105, 105]);
+      expect(
+        harness.stateOf(_routeConfig(105, episodeNumber: 5)).isPlaying,
+        isTrue,
+      );
+
+      await harness.unmount();
+    });
+
+    testWidgets('预取非相邻集：预取 105 后选 122 必须为 122 单独取票，旧槽作废', (tester) async {
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: _ScriptedProgressApi(),
+      );
+      natives.mediaApi.tokenLifetime = const Duration(hours: 1);
+      final harness = await _mountWatchRoute(tester, natives: natives);
+      await _reachEightyPercent(tester, natives.players.single);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105]);
+
+      await _openPicker(tester);
+      await tester.tap(find.byKey(const Key('player-episode-option-122')));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105, 122]);
+      expect(find.text('番剧  第8话'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('上一集'));
+      await _settleIo(tester, 30);
+      expect(natives.mediaApi.requestedEpisodeIds, [100, 105, 122, 105]);
+      expect(find.text('番剧  第5话'), findsOneWidget);
+
+      await harness.unmount();
+    });
+
+    testWidgets('预取跳过：时长未知或后继已下载时不取票', (tester) async {
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: _ScriptedProgressApi(),
+        downloads: () => _LocalDownloadNotifier({105: '/dl/105.mkv'}),
+      );
+      natives.mediaApi.tokenLifetime = const Duration(hours: 1);
+      final harness = await _mountWatchRoute(tester, natives: natives);
+      final player = natives.players.single;
+      // 时长未知：位置再大也不预取。
+      player.setPosition(const Duration(minutes: 23));
+      await _settleIo(tester);
+      expect(natives.mediaApi.requestedEpisodeIds, [100]);
+      // 后继已下载：不取票，切集直接走本地文件。
+      await _reachEightyPercent(tester, player);
+      expect(natives.mediaApi.requestedEpisodeIds, [100]);
+
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(natives.players.last.opened.single.uri, '/dl/105.mkv');
+      expect(natives.mediaApi.requestedEpisodeIds, [100]);
+
+      await harness.unmount();
+    });
+
+    testWidgets('退出时原生暂停失败：即时返回、无未处理异常', (tester) async {
+      final harness = await _mountWatchRoute(tester);
+      final player = harness.natives.players.single;
+      player.failNextPause = true;
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(PlayerScreen), findsNothing);
+      expect(harness.refreshCount, 1);
+      expect(player.disposeCount, 1);
+
+      await tester.pumpWidget(const SizedBox());
+      await _settleIo(tester);
+      expect(tester.takeException(), isNull);
     });
   });
 }

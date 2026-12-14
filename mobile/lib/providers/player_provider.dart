@@ -14,6 +14,8 @@ import '../api/progress_api.dart';
 import '../models/anime.dart';
 import '../models/playback_interaction.dart';
 import '../models/playback_seek.dart' show seekBaselineWindow, seekEndMargin;
+import '../models/session_stamp.dart';
+import '../services/media_prefetch.dart';
 import '../services/playback_interaction_controller.dart';
 import '../services/progress_outbox.dart';
 import '../utils/api_error.dart';
@@ -24,6 +26,13 @@ import 'download_provider.dart';
 // 正常速率常量/函数已移至共享契约，这里重新导出以保持旧导入兼容。
 export '../models/playback_interaction.dart'
     show playbackRateOptions, normalizePlaybackRate, playbackRateLabel;
+
+/// 本地断点快照（契约 4.9 ProgressOutbox.snapshot 的结果）。
+typedef _ResumeSnapshot = ({
+  PendingProgress? local,
+  bool pending,
+  int revision,
+});
 
 @immutable
 class PlayerLaunchInfo {
@@ -253,7 +262,6 @@ class PlayerNotifier extends Notifier<PlayerState> {
 
   final _subscriptions = <StreamSubscription<dynamic>>[];
   Timer? _progressTimer;
-  Future<void>? _reportChain;
   Future<void>? _disposeFuture;
 
   late final ProgressApi _progressApi;
@@ -273,6 +281,16 @@ class PlayerNotifier extends Notifier<PlayerState> {
   bool _mediaTokenRefreshInFlight = false;
   bool _mediaRefreshAborted = false;
   bool _didNearExpiryReopen = false;
+
+  /// 首次打开的媒体票据（与进度读取并行请求），只消费一次。
+  Future<MediaTokenResult>? _initialTicket;
+
+  /// 断点恢复失败回退从头播时的原断点（秒）：实际位置追上它或用户主动 seek 成功前，
+  /// 屏蔽所有自动进度写（含短暂停、切集、释放）；播放自然完成仍可上报已看。
+  int? _autoWriteBlockedUntil;
+
+  /// 自动保存失败只提示一次，避免定时器反复弹出。
+  bool _autoSaveFailureNotified = false;
 
   /// 连续 seek 基线：最近一次 seek 目标，在 seekBaselineWindow 内作为相对 seek 起点。
   Duration? _seekBaseline;
@@ -348,41 +366,99 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   Future<void> _initialize() async {
-    // 先同步 outbox 中待上传的进度，确保服务端有最新位置后再查询断点
+    // 先让出一次微任务：build 返回初始 state 后才可能同步写错误态。
+    await Future<void>.value();
+    if (!_sessionActive) {
+      return;
+    }
     final authState = ref.read(authProvider);
-    final serverUrl = authState.serverUrl ?? config.serverUrl;
-    final userId = authState.user?.id ?? 0;
-    final token = authState.token ?? config.token;
     // 未登录/无有效身份时不应以 userId=0 写入或上报进度（P11）。
-    if (userId <= 0 || token.isEmpty) {
+    if (authState.stamp == null) {
       _setState(state.copyWith(isLoading: false, error: '请先登录'));
       return;
     }
-    try {
-      final outbox = ref.read(progressOutboxProvider);
-      await outbox.syncAll(serverUrl, userId, token);
-    } catch (_) {}
-    if (_disposed || _disposing) {
+    // 初始身份或客户端与本会话不符：立即终止，不发票据或进度请求。
+    final stamp = _stampForConfig(authState);
+    if (stamp == null) {
+      _setState(state.copyWith(isLoading: false, error: '登录状态已变化，请返回后重新进入'));
+      return;
+    }
+    final episodeId = config.episodeId;
+    final outbox = ref.read(progressOutboxProvider);
+    final downloads = ref.read(downloadProvider.notifier);
+    final degraded = authState.isSessionDegraded;
+
+    // 登录有效时先读取本地断点快照与下载索引就绪；两者都已在内部消费异常。
+    final snapshotFuture = _readSnapshot(outbox, stamp, episodeId);
+    final readyFuture = _awaitDownloadsReady(downloads);
+    final snapshot = await snapshotFuture;
+    await readyFuture;
+    if (!_initStillValid()) {
       return;
     }
 
-    try {
-      final progress = await _progressApi.getEpisodeProgress(config.episodeId);
-      if (_disposed || _disposing) {
-        return;
-      }
-      _savedPosition = progress.position < 0 ? 0 : progress.position;
-      _setState(
-        state.copyWith(
-          savedPosition: _savedPosition,
-          isRestoring: _savedPosition > 0,
-          // 服务端为观看状态权威；已确认的 true 不被 false 覆盖。
-          isWatched: state.isWatched || progress.watched,
-        ),
-      );
-    } catch (_) {
-      // 进度查询失败时仍尝试打开视频，避免一次接口异常阻塞播放。
+    final localPath = downloads.localFilePath(config.serverUrl, episodeId);
+    if (config.localOnly && localPath == null) {
+      // 下载页进入只允许本地：缺文件明确提示，不自动改播网络。
+      _setState(state.copyWith(isLoading: false, error: '本地文件不存在，请在下载页重新下载'));
+      return;
     }
+    final local = snapshot?.local;
+    final hasPending = snapshot?.pending ?? false;
+    var position = local != null && local.position > 0 ? local.position : 0;
+    // 只有确认缓存中的已看来自服务端确认；待发记录的 watched 不算。
+    var watched = !hasPending && (local?.watched ?? false);
+    if (hasPending) {
+      // 补报异步交给发件箱，不在初始化前置等待。
+      unawaited(_flushInBackground(outbox, stamp, episodeId));
+    }
+    if (localPath != null) {
+      if (!hasPending && !degraded && !config.localOnly) {
+        // 普通在线命中本地且无 pending：远端断点最多等待 800ms，超时回缓存。
+        final remote = await _readRemoteResume(
+          outbox,
+          stamp,
+          snapshot,
+          const Duration(milliseconds: 800),
+        );
+        if (!_initStillValid()) {
+          return;
+        }
+        if (remote != null) {
+          position = remote.position;
+          watched = watched || remote.watched;
+        }
+      }
+      // 有 pending、降级登录或本地专用：以本地正位置或 0 立即起播，不等网络。
+    } else {
+      // 流媒体：票据与进度同时请求；有 pending 直接用本地，其他最多等 2s。
+      _initialTicket = _takeTicket(stamp, episodeId);
+      if (!hasPending) {
+        final remote = await _readRemoteResume(
+          outbox,
+          stamp,
+          snapshot,
+          const Duration(seconds: 2),
+        );
+        if (!_initStillValid()) {
+          return;
+        }
+        if (remote != null) {
+          position = remote.position;
+          watched = watched || remote.watched;
+        }
+      }
+    }
+
+    _savedPosition = position < 0 ? 0 : position;
+    _setState(
+      state.copyWith(
+        savedPosition: _savedPosition,
+        isRestoring: _savedPosition > 0,
+        // 服务端为观看状态权威；已确认的 true 不被 false 覆盖。
+        isWatched: state.isWatched || watched,
+      ),
+    );
 
     if (_disposed || _disposing) {
       return;
@@ -411,6 +487,10 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _setState(state.copyWith(isLoading: false, error: '当前服务器不支持媒体票据，请升级服务器'));
       return;
     } catch (_) {
+      if (!_initStillValid()) {
+        // 取消或会话已过期：不写 UI。
+        return;
+      }
       if (_isWithin60sOfExpiry() && !_didNearExpiryReopen) {
         _didNearExpiryReopen = true;
         // _refreshMediaToken 内部已捕获异常并设置错误态/复位标志,不会逃逸到 zone(P1)。
@@ -433,8 +513,140 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
   }
 
+  /// 读取本地断点快照；会话失效或存储不可读时返回 null（调用方随后自行核对会话）。
+  Future<_ResumeSnapshot?> _readSnapshot(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    int episodeId,
+  ) async {
+    try {
+      return await outbox.snapshot(stamp, episodeId);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 等待下载索引恢复；恢复失败只表示没有可信本地文件，不阻塞在线播放。
+  static Future<void> _awaitDownloadsReady(DownloadNotifier downloads) async {
+    try {
+      await downloads.ready;
+    } catch (_) {
+      // 恢复失败由下载页提示；播放器按无本地文件处理。
+    }
+  }
+
+  /// 有限等待远端断点。超时或失败返回 null（调用方回缓存）；迟到结果只按 C9 更新缓存
+  /// 与已看，不能二次 seek。可接受的远端记录按 C9 合并；读取前后 revision 改变则重读本地。
+  Future<({int position, bool watched})?> _readRemoteResume(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    _ResumeSnapshot? snapshot,
+    Duration timeout,
+  ) async {
+    final episodeId = config.episodeId;
+    final revision = snapshot?.revision ?? 0;
+    final request = _progressApi.getEpisodeProgress(episodeId);
+    final EpisodeProgress remote;
+    try {
+      remote = await request.timeout(timeout);
+    } on TimeoutException {
+      unawaited(
+        request.then<void>(
+          (late) => _acceptLateRemote(outbox, stamp, late, revision),
+          onError: (Object _, StackTrace _) {},
+        ),
+      );
+      return null;
+    } catch (_) {
+      // 进度查询失败时回缓存，避免一次接口异常阻塞播放。
+      return null;
+    }
+    if (!_initStillValid()) {
+      return null;
+    }
+    if (await _acceptRemote(outbox, stamp, remote, revision)) {
+      final cached = snapshot?.local;
+      final position = remote.position > 0
+          ? remote.position
+          // 远端 0 不清本地正断点。
+          : (cached != null && cached.position > 0 ? cached.position : 0);
+      return (position: position, watched: remote.watched);
+    }
+    if (!_initStillValid()) {
+      return null;
+    }
+    // 版本变化或已有 pending：丢弃远端断点，重读本地；服务端已看仍取并集。
+    final reread = await _readSnapshot(outbox, stamp, episodeId);
+    if (reread == null) {
+      return null;
+    }
+    final local = reread.local;
+    return (
+      position: local != null && local.position > 0 ? local.position : 0,
+      watched: remote.watched || (!reread.pending && (local?.watched ?? false)),
+    );
+  }
+
+  Future<bool> _acceptRemote(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    EpisodeProgress remote,
+    int revision,
+  ) async {
+    try {
+      return await outbox.acceptRemote(stamp, remote, revision);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 超时后迟到的远端断点：只更新确认缓存与已看状态，不再定位。
+  Future<void> _acceptLateRemote(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    EpisodeProgress remote,
+    int revision,
+  ) async {
+    await _acceptRemote(outbox, stamp, remote, revision);
+    if (remote.watched && _mayApplyAsyncResult() && !state.isWatched) {
+      _setState(state.copyWith(isWatched: true));
+    }
+  }
+
+  /// 经预读槽取当前集票据；立即挂错误处理，实际消费方仍拿到原错误。
+  Future<MediaTokenResult> _takeTicket(SessionStamp stamp, int episodeId) {
+    final future = ref.read(mediaPrefetchProvider).take(stamp, episodeId);
+    unawaited(future.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+    return future;
+  }
+
+  /// 初始化仍有效：会话未释放，且当前登录与客户端仍属于本会话 config。
+  bool _initStillValid() {
+    if (!_sessionActive) {
+      return false;
+    }
+    return _stampForConfig(ref.read(authProvider)) != null;
+  }
+
+  /// 当前会话快照仍属于本会话 config（同服同用户，票据刷新不改变归属）且
+  /// 全局 ApiClient 地址与票据一致时返回它，否则 null。调用方须保证 Ref 仍挂载。
+  SessionStamp? _stampForConfig(AuthState authState) {
+    final stamp = authState.stamp;
+    if (stamp == null ||
+        stamp.serverUrl != config.serverUrl ||
+        stamp.userId != config.userId) {
+      return null;
+    }
+    try {
+      return ref.read(apiClientProvider).matchesSession(stamp) ? stamp : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // 使用媒体票据打开播放地址；票据接口不可用时按硬失败处理。
-  Future<Media> _buildOpenMedia() async {
+  // refresh=true 为续期：只向原媒体 API 取当前集新票，不读写预取槽。
+  Future<Media> _buildOpenMedia({bool refresh = false}) async {
     final authState = ref.read(authProvider);
     final serverUrl = authState.serverUrl ?? config.serverUrl;
     final localPath = ref
@@ -448,9 +660,28 @@ class PlayerNotifier extends Notifier<PlayerState> {
         start: _savedPosition > 0 ? Duration(seconds: _savedPosition) : null,
       );
     }
-    final mediaApi = ref.read(mediaApiProvider);
+    if (config.localOnly) {
+      // 本地专用：缺文件明确报错，不自动改播网络。
+      throw StateError('本地文件不存在');
+    }
+    final Future<MediaTokenResult> Function(int episodeId) requestMediaToken;
+    if (refresh) {
+      requestMediaToken = ref.read(mediaApiProvider).fetchMediaToken;
+    } else {
+      final initial = _initialTicket;
+      _initialTicket = null;
+      if (initial != null) {
+        requestMediaToken = (_) => initial;
+      } else {
+        final stamp = _stampForConfig(authState);
+        if (stamp == null) {
+          throw StateError('会话已切换，放弃取票');
+        }
+        requestMediaToken = (episodeId) => _takeTicket(stamp, episodeId);
+      }
+    }
     final built = await buildPlayerMedia(
-      requestMediaToken: mediaApi.fetchMediaToken,
+      requestMediaToken: requestMediaToken,
       serverUrl: serverUrl,
       episodeId: config.episodeId,
       startPositionSeconds: _savedPosition,
@@ -493,7 +724,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _mediaTokenRefreshInFlight = true;
     _mediaRefreshAborted = false;
     try {
-      final media = await _buildOpenMedia();
+      final media = await _buildOpenMedia(refresh: true);
       if (_disposed || _disposing || _mediaRefreshAborted) {
         return;
       }
@@ -607,7 +838,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
         !state.isRestoring &&
         !_disposing &&
         !_disposed) {
-      unawaited(_queueCurrentProgress());
+      _persistQuietly();
     }
   }
 
@@ -624,13 +855,20 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (completed && !_disposing && !_disposed) {
       // 完成即撤销 boost 与旧自动播放许可。
       _interaction.requestPause();
-      unawaited(_queueCurrentProgress(forceWatched: true));
+      _persistQuietly(forceWatched: true);
     }
   }
 
   void _handlePosition(Duration position) {
     if (_disposed) {
       return;
+    }
+    final blockedUntil = _autoWriteBlockedUntil;
+    if (blockedUntil != null &&
+        !state.isRestoring &&
+        position.inSeconds >= blockedUntil - 2) {
+      // 实际位置已追上原断点：解除自动进度写屏蔽。
+      _autoWriteBlockedUntil = null;
     }
     _setState(state.copyWith(position: position));
   }
@@ -776,7 +1014,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (!restored) {
       // 断点恢复失败时不进入终态 error（媒体已加载、从头播放完全可行），
       // 回退为从头播放，但保留原来的正进度哨兵，避免后续 0 上报覆盖服务端断点。
+      // 追上原断点或用户主动 seek 成功前屏蔽所有自动进度写，并提示从头播放。
       final origSaved = _savedPosition;
+      _autoWriteBlockedUntil = origSaved;
       _restoreHandled = true;
       _setState(
         state.copyWith(
@@ -784,6 +1024,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
           isRestoring: false,
           savedPosition: origSaved,
           position: Duration.zero,
+          notice: '断点恢复失败，已从头播放',
         ),
       );
       try {
@@ -896,7 +1137,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
           state.isPlaying &&
           !state.isBuffering &&
           !state.isRestoring) {
-        unawaited(_queueCurrentProgress());
+        _persistQuietly();
       }
     });
   }
@@ -914,23 +1155,53 @@ class PlayerNotifier extends Notifier<PlayerState> {
     await player.play();
   }
 
-  Future<void> pause() async {
+  Future<void> pause() => pauseAndReport();
+
+  /// 暂停并登记本地保存：原生暂停与必要的本地持久化并行，二者都完成才算成功，
+  /// HTTP ACK 不阻塞。原生失败沿原异常；落盘失败（含身份已切换未能写入）抛 StateError。
+  /// 抛错前若会话仍挂载就设置 notice；调用方（换集等待）据此保留原集。
+  Future<void> pauseAndReport() async {
     if (_disposed || _disposing) {
       return;
     }
     // 首次 await 前同步清除播放意图。
     _interaction.requestPause();
-    // 同样在首个 await 前同步捕获旧集、位置、watched、身份与 outbox，并登记本地保存；
+    // 同样在首个 await 前同步捕获旧集、位置、watched、身份与 outbox，并登记本地持久化；
     // native pause 返回后会话可能已被换集/退出释放，不能再读 state/ref。
-    final queued = _queueCurrentProgress();
+    final persisted = _persistCurrentProgress();
+    Object? nativeError;
+    StackTrace? nativeStack;
     try {
       await player.pause();
-    } finally {
-      await queued;
+    } catch (error, stackTrace) {
+      nativeError = error;
+      nativeStack = stackTrace;
+    }
+    StateError? persistError;
+    try {
+      if (!await persisted) {
+        persistError = StateError('会话已切换，本地进度未保存');
+      }
+    } on StateError catch (error) {
+      persistError = error;
+    } catch (error) {
+      persistError = StateError('本地进度保存失败：$error');
+    }
+    if (nativeError != null) {
+      _noticeIfActive('暂停失败，请重试');
+      Error.throwWithStackTrace(nativeError, nativeStack!);
+    }
+    if (persistError != null) {
+      _noticeIfActive('本地保存进度失败，请重试');
+      throw persistError;
     }
   }
 
-  Future<void> pauseAndReport() => pause();
+  void _noticeIfActive(String message) {
+    if (_sessionActive) {
+      _setState(state.copyWith(notice: message));
+    }
+  }
 
   /// 将当前会话剧集单向标为已看：固定发送 position=0 哨兵与 watched=true。
   ///
@@ -976,6 +1247,16 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (!_mayApplyAsyncResult()) {
       return;
     }
+    // 服务确认后只在本地合并已看并保留断点，不创建待发记录。
+    final stamp = _stampForConfig(ref.read(authProvider));
+    if (stamp != null) {
+      final remembered = ref
+          .read(progressOutboxProvider)
+          .rememberWatched(stamp, episodeId);
+      unawaited(
+        remembered.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+    }
     _setState(state.copyWith(isWatched: true, isMarkingWatched: false));
   }
 
@@ -1017,6 +1298,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
       if (_disposed || _disposing) {
         return;
       }
+      // 用户主动 seek 成功：解除恢复失败后的自动进度写屏蔽（失败不解锁）。
+      _autoWriteBlockedUntil = null;
       _setState(state.copyWith(position: target, isCompleted: false));
     } catch (_) {
       if (_disposed || _disposing) {
@@ -1214,86 +1497,108 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
   }
 
-  Future<void> _queueCurrentProgress({bool forceWatched = false}) async {
-    if (_disposed) {
+  /// 自动上报入口（定时器、播放停止、完成）：登记持久化并消费异常，不产生未处理 Future。
+  void _persistQuietly({bool forceWatched = false}) {
+    final Future<bool> persisted;
+    try {
+      persisted = _persistCurrentProgress(forceWatched: forceWatched);
+    } catch (_) {
       return;
     }
-    await _queueProgressReport(
+    unawaited(
+      persisted.then<void>(
+        (_) {},
+        onError: (Object _, StackTrace _) {
+          if (_autoSaveFailureNotified) {
+            return;
+          }
+          _autoSaveFailureNotified = true;
+          _noticeIfActive('本地保存进度失败');
+        },
+      ),
+    );
+  }
+
+  /// 按当前状态登记本地持久化。true 表示无需写入或已成功落盘；false 表示身份已不属于
+  /// 本会话而未写入；存储拒绝抛 StateError。
+  Future<bool> _persistCurrentProgress({bool forceWatched = false}) {
+    if (_disposed) {
+      return Future<bool>.value(true);
+    }
+    // 恢复失败回退从头播：追上原断点或主动 seek 成功前不写（自然完成仍可上报已看）。
+    if (_autoWriteBlockedUntil != null && !forceWatched) {
+      return Future<bool>.value(true);
+    }
+    return _persistProgress(
       position: state.position,
       watched: forceWatched || _isWatched(state.position),
     );
   }
 
-  /// 同步捕获快照并登记本地保存（第一个 await 前完成），之后再串行发送。
+  /// 同步捕获快照并登记本地持久化（第一个 await 前完成），落盘成功后再异步补报。
   ///
   /// 调用方须保证会话仍有效（Ref 挂载）；记录归属于本会话 config 的
   /// serverUrl/userId/episodeId，而非发送时的当前账号。
-  Future<void> _queueProgressReport({
+  Future<bool> _persistProgress({
     required Duration position,
     required bool watched,
-  }) async {
+  }) {
     if (_disposed || !_hasOpened) {
-      return;
+      return Future<bool>.value(true);
     }
     // 断点恢复确认完成前（媒体尚未定位到断点，position 为 0 或瞬态值）
-    // 不上报也不写 outbox，避免覆盖服务端已保存的断点；与 _handlePlaying/定时器路径一致。
+    // 不写本地，避免覆盖已保存的断点；与 _handlePlaying/定时器路径一致。
     if (state.isRestoring) {
-      return;
+      return Future<bool>.value(true);
     }
     final safePosition = position.inSeconds < 0 ? 0 : position.inSeconds;
     if (!shouldQueueProgress(safePosition)) {
-      return;
+      return Future<bool>.value(true);
     }
-    final now = DateTime.now().toIso8601String();
+    final stamp = _stampForConfig(ref.read(authProvider));
+    if (stamp == null) {
+      // 账号或服务器已变：不借当前账号写入旧身份的记录。
+      return Future<bool>.value(false);
+    }
     final episodeId = config.episodeId;
     final outbox = ref.read(progressOutboxProvider);
-    // 立即持久化到 outbox，防止进程在网络请求期间被杀死导致进度丢失
-    final record = PendingProgress(
-      serverUrl: config.serverUrl,
-      userId: config.userId,
-      episodeId: episodeId,
-      position: safePosition,
-      watched: watched,
-      updatedAt: now,
+    final persisted = outbox.persist(
+      stamp,
+      PendingProgress(
+        serverUrl: config.serverUrl,
+        userId: config.userId,
+        episodeId: episodeId,
+        position: safePosition,
+        watched: watched,
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      ),
     );
-    await outbox.save(record);
-    if (_disposed || _disposing) {
-      return Future<void>.value();
+    // 先完成持久化再异步启动补报；长寿命发件箱继续发送，不读失效 ref。
+    unawaited(
+      persisted.then<void>((ok) {
+        if (ok) {
+          unawaited(_flushInBackground(outbox, stamp, episodeId));
+        }
+      }, onError: (Object _, StackTrace _) {}),
+    );
+    return persisted;
+  }
+
+  /// 后台单集补报：会话与身份未变时只合并服务端确认的 true，后来的 false 不覆盖 true。
+  Future<void> _flushInBackground(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    int episodeId,
+  ) async {
+    final bool confirmedWatched;
+    try {
+      confirmedWatched = await outbox.flushEpisode(stamp, episodeId);
+    } catch (_) {
+      return;
     }
-    // 网络发送放入串行队列，失败时 outbox 中的记录保留
-    final previous = _reportChain ?? Future<void>.value();
-    final next = previous.then<void>((_) async {
-      // 发送前再次核对：会话失效、账号或服务器已变则跳过 HTTP，保留 outbox，
-      // 不借当前账号发送旧身份的记录。
-      if (!_sessionActive) {
-        return;
-      }
-      final authState = ref.read(authProvider);
-      final token = authState.token;
-      if (token == null ||
-          token.isEmpty ||
-          !_matchesSessionIdentity(authState)) {
-        return;
-      }
-      try {
-        await _progressApi.reportProgress(
-          episodeId,
-          safePosition,
-          watched,
-          token: token,
-        );
-        await outbox.removeIfMatched(record);
-      } catch (_) {
-        // 上报失败不打断播放或后续上报，outbox 中的记录会在下次重试。
-        return;
-      }
-      // 明确成功且会话与身份未变时，只合并确认的 true，旧 false 永不覆盖 true。
-      if (watched && _mayApplyAsyncResult() && !state.isWatched) {
-        _setState(state.copyWith(isWatched: true));
-      }
-    });
-    _reportChain = next;
-    return next;
+    if (confirmedWatched && _mayApplyAsyncResult() && !state.isWatched) {
+      _setState(state.copyWith(isWatched: true));
+    }
   }
 
   bool _isWatched(Duration position) {
@@ -1309,9 +1614,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (running != null) {
       return running;
     }
-    Future<void>? finalSave;
+    Future<bool>? finalSave;
     if (!_disposed && !_disposing && ref.mounted) {
-      finalSave = _queueCurrentProgress();
+      try {
+        finalSave = _persistCurrentProgress();
+      } catch (_) {
+        finalSave = null;
+      }
     }
     final future = _disposeInternal(finalSave);
     _disposeFuture = future;
@@ -1329,7 +1638,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     return future;
   }
 
-  Future<void> _disposeInternal(Future<void>? registeredSave) async {
+  Future<void> _disposeInternal(Future<bool>? registeredSave) async {
     if (_disposed) {
       return;
     }
