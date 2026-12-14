@@ -51,6 +51,11 @@ let cleanupGeneration = 0
 // 预览绑定发起预览时的持久化登录会话（与 api 请求拦截器同源，读 localStorage）：
 // 另一标签页换号/退出只改 localStorage、不改本页 Pinia，故打开确认、发送清理、响应回写前都要复核。
 let previewSessionToken: string | null = null
+// 详情加载请求序号：只有最新一次 load 且其番剧 ID 仍等于当前路由时，成功/失败/finally 才回写页面，
+// 防止切换番剧后旧番剧迟到的响应覆盖当前页面（随后删除/编辑/重绑会作用到路由番剧上）。
+let loadSeq = 0
+// 编辑表单所属的番剧 ID（openEdit 时绑定），切换番剧后不得把旧表单提交到新番剧。
+let editAnimeId: number | null = null
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
 // 提交前归一化为 0（后端 ep_count 为 int，无法绑定空字符串）。
 const editForm = reactive<{
@@ -61,8 +66,21 @@ const editForm = reactive<{
   file_path: string
 }>({ title: '', title_cn: '', summary: '', ep_count: 0, file_path: '' })
 
+function isLoadCurrent(seq: number, id: number) {
+  return seq === loadSeq && id === animeId.value
+}
+
+// 页面展示的番剧必须就是路由番剧，基于展示数据调用接口的操作才可执行。
+function ensureDisplayedAnimeIsRoute() {
+  if (anime.value && anime.value.id === animeId.value) return true
+  error.value = '页面数据与当前番剧不一致，请刷新后重试'
+  return false
+}
+
 async function load() {
-  if (!Number.isInteger(animeId.value) || animeId.value <= 0) {
+  const seq = ++loadSeq
+  const id = animeId.value
+  if (!Number.isInteger(id) || id <= 0) {
     error.value = '无效的番剧 ID'
     loading.value = false
     return
@@ -73,10 +91,11 @@ async function load() {
   scanMessage.value = ''
   try {
     const [currentAnime, currentEpisodes, currentProgress] = await Promise.all([
-      getAnime(animeId.value),
-      listEpisodes(animeId.value),
-      getAnimeProgress(animeId.value),
+      getAnime(id),
+      listEpisodes(id),
+      getAnimeProgress(id),
     ])
+    if (!isLoadCurrent(seq, id)) return
     anime.value = currentAnime
     episodes.value = currentEpisodes
     progressByEpisode.value = new Map(currentProgress.map((progress) => [progress.episode_id, progress]))
@@ -84,17 +103,19 @@ async function load() {
     showFullSummary.value = false
     rebindBangumiId.value = currentAnime.bangumi_id
   } catch (e: unknown) {
+    if (!isLoadCurrent(seq, id)) return
     error.value = e instanceof ApiError ? e.message : '加载番剧失败'
     anime.value = null
     episodes.value = []
     progressByEpisode.value = new Map()
   } finally {
-    loading.value = false
+    if (isLoadCurrent(seq, id)) loading.value = false
   }
 }
 
 function openEdit() {
   if (!anime.value) return
+  editAnimeId = anime.value.id
   editForm.title = anime.value.title
   editForm.title_cn = anime.value.title_cn
   editForm.summary = anime.value.summary
@@ -104,6 +125,12 @@ function openEdit() {
 }
 
 async function saveEdit() {
+  if (!ensureDisplayedAnimeIsRoute()) return
+  if (editAnimeId !== animeId.value) {
+    error.value = '编辑表单不属于当前番剧，请重新打开编辑'
+    showEdit.value = false
+    return
+  }
   saving.value = true
   error.value = ''
   // ep_count 允许为 '' 或小数输入，提交前统一归一化为非负整数（后端字段为 int）。
@@ -123,17 +150,23 @@ async function saveEdit() {
 }
 
 async function handleScan() {
+  if (!ensureDisplayedAnimeIsRoute()) return
   // 重扫会改变剧集快照，旧预览作废，须重新预览。
   invalidateMissingPreview()
+  const id = animeId.value
   scanning.value = true
   scanError.value = ''
   scanMessage.value = ''
   try {
-    const result = await scanAnime(animeId.value)
+    const result = await scanAnime(id)
+    // 扫描期间已切到别的番剧：旧番剧的剧集不得写回当前页面。
+    if (id !== animeId.value) return
     episodes.value = result.episodes
     await refreshProgress()
+    if (id !== animeId.value) return
     scanMessage.value = `扫描完成，共识别 ${result.scanned} 集`
   } catch (e: unknown) {
+    if (id !== animeId.value) return
     scanError.value = e instanceof ApiError ? e.message : '扫描失败'
   } finally {
     scanning.value = false
@@ -141,6 +174,8 @@ async function handleScan() {
 }
 
 async function handleRebind() {
+  if (!ensureDisplayedAnimeIsRoute()) return
+  const id = animeId.value
   const bangumiId = rebindBangumiId.value === '' ? 0 : Number(rebindBangumiId.value)
   if (!Number.isInteger(bangumiId) || bangumiId <= 0) {
     error.value = 'bangumi_id 必须大于 0'
@@ -150,12 +185,15 @@ async function handleRebind() {
   error.value = ''
   scanMessage.value = ''
   try {
-    const updated = await rebindAnime(animeId.value, bangumiId)
+    const updated = await rebindAnime(id, bangumiId)
+    // 重绑期间已切到别的番剧：旧番剧的结果不得覆盖当前页面。
+    if (id !== animeId.value || updated.id !== id) return
     anime.value = updated
     coverFailed.value = false
     rebindBangumiId.value = updated.bangumi_id
     scanMessage.value = '重绑成功'
   } catch (e: unknown) {
+    if (id !== animeId.value) return
     error.value = e instanceof ApiError ? e.message : '重绑失败'
   } finally {
     rebinding.value = false
@@ -163,6 +201,7 @@ async function handleRebind() {
 }
 
 async function handleDelete() {
+  if (!ensureDisplayedAnimeIsRoute()) return
   if (!window.confirm('确定删除这部番剧吗？关联的集数也会一并删除。')) return
   try {
     await deleteAnime(animeId.value)
@@ -204,6 +243,7 @@ function invalidateMissingPreview() {
 
 async function handlePreviewMissing() {
   if (previewingMissing.value || deletingMissing.value) return
+  if (!ensureDisplayedAnimeIsRoute()) return
   invalidateMissingPreview()
   const generation = cleanupGeneration
   const id = animeId.value
@@ -324,10 +364,13 @@ async function handleDownload(episode: Episode) {
 }
 
 async function refreshProgress() {
+  const id = animeId.value
   try {
-    const currentProgress = await getAnimeProgress(animeId.value)
+    const currentProgress = await getAnimeProgress(id)
+    if (id !== animeId.value) return
     progressByEpisode.value = new Map(currentProgress.map((progress) => [progress.episode_id, progress]))
   } catch (e: unknown) {
+    if (id !== animeId.value) return
     if (!scanError.value) scanError.value = e instanceof ApiError ? e.message : '刷新观看进度失败'
   }
 }

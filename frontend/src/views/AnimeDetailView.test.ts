@@ -5,11 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AnimeDetailView from './AnimeDetailView.vue'
 import api, { ApiError, TOKEN_STORAGE_KEY } from '../api'
 import {
+  deleteAnime,
   deleteMissing,
   getAnime,
   listEpisodes,
   previewMissing,
+  rebindAnime,
   scanAnime,
+  updateAnime,
   type MissingPreview,
 } from '../api/anime'
 import { getAnimeProgress } from '../api/progress'
@@ -22,7 +25,7 @@ vi.mock('vue-router', async () => {
   routeHolder.route = reactive({ params: { id: '1' } })
   return {
     useRoute: () => routeHolder.route,
-    useRouter: () => ({ push: vi.fn() }),
+    useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   }
 })
 
@@ -34,6 +37,7 @@ vi.mock('../api/anime', () => ({
   deleteAnime: vi.fn(),
   previewMissing: vi.fn(),
   deleteMissing: vi.fn(),
+  rebindAnime: vi.fn(),
 }))
 vi.mock('../api/progress', () => ({
   getAnimeProgress: vi.fn(),
@@ -576,3 +580,197 @@ describe('R22-6 cross-tab session change invalidates the missing-episode cleanup
   })
 })
 
+
+describe('R22B-P1_2 detail load requests are sequenced and bound to the route anime id', () => {
+  function animeOf(id: number) {
+    return {
+      id,
+      title: `Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 9500 + id,
+      cover: '',
+      summary: 'summary',
+      ep_count: 4,
+      file_path: `dir${id}`,
+      created_at: '',
+    }
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    routeHolder.route!.params.id = '1'
+    asMock(getAnime).mockImplementation(async (id: number) => animeOf(id))
+    asMock(listEpisodes).mockResolvedValue([ep3, ep4])
+    asMock(getAnimeProgress).mockResolvedValue([])
+    asMock(previewMissing).mockResolvedValue(ep3Preview)
+    asMock(deleteAnime).mockResolvedValue(undefined)
+    asMock(updateAnime).mockResolvedValue(undefined)
+    asMock(rebindAnime).mockImplementation(async (id: number, bangumiId: number) => ({ ...animeOf(id), bangumi_id: bangumiId }))
+    asMock(scanAnime).mockResolvedValue({ scanned: 2, episodes: [ep3, ep4] })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function title(wrapper: ReturnType<typeof mount>) {
+    return wrapper.find('#detail-title').exists() ? wrapper.find('#detail-title').text() : ''
+  }
+
+  it('R22B-P1_2 reviewer repro: late post-cleanup reload of A after switching to B does not overwrite B, delete targets the shown anime', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    asMock(deleteMissing).mockResolvedValue({ deleted: 1 })
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    const lateA = deferred<ReturnType<typeof animeOf>>()
+    asMock(getAnime).mockImplementation((id: number) => (id === 1 ? lateA.promise : Promise.resolve(animeOf(id))))
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    await flushPromises()
+    expect(deleteMissing).toHaveBeenCalledWith(1, 'rev-a', [30])
+
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+
+    lateA.resolve(animeOf(1))
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    expect(wrapper.text()).not.toContain('Anime 1')
+    expect(wrapper.text()).toContain('dir2')
+
+    await findButton(wrapper, '删除番剧')!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(deleteAnime).toHaveBeenCalledTimes(1)
+    expect(deleteAnime).toHaveBeenCalledWith(2)
+    wrapper.unmount()
+  })
+
+  it('R22B-P1_2 a late failure of the old anime load does not overwrite the new anime or set its error', async () => {
+    const lateA = deferred<ReturnType<typeof animeOf>>()
+    asMock(getAnime).mockImplementation((id: number) => (id === 1 ? lateA.promise : Promise.resolve(animeOf(id))))
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    lateA.reject(new ApiError(9999, '番剧 1 加载失败'))
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    expect(wrapper.text()).not.toContain('番剧 1 加载失败')
+    expect(wrapper.text()).not.toContain('番剧不存在')
+    expect(wrapper.findAll('.episode-tile')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('R22B-P1_2 the old load finally does not clear the loading state of the newer load', async () => {
+    const lateA = deferred<ReturnType<typeof animeOf>>()
+    const pendingB = deferred<ReturnType<typeof animeOf>>()
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 1')
+    // A 的再次加载（如编辑后刷新）在途时切到 B，B 也在途。
+    asMock(getAnime).mockImplementation((id: number) => (id === 1 ? lateA.promise : pendingB.promise))
+    asMock(updateAnime).mockResolvedValue(undefined)
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenCalledWith(1, expect.objectContaining({ title: 'Anime 1' }))
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    lateA.resolve(animeOf(1))
+    await flushPromises()
+    expect(wrapper.text()).toContain('加载中')
+    expect(findButton(wrapper, '删除番剧')).toBeUndefined()
+    pendingB.resolve(animeOf(2))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('加载中')
+    expect(title(wrapper)).toBe('Anime 2')
+    wrapper.unmount()
+  })
+
+  it('R22B-P1_2 an edit form opened for A is not submitted against B after switching', async () => {
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    expect((wrapper.find('#edit-title').element as HTMLInputElement).value).toBe('Anime 1')
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    if (wrapper.find('form.edit-form').exists()) {
+      await wrapper.find('form.edit-form').trigger('submit')
+      await flushPromises()
+    }
+    expect(updateAnime).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('R22B-P1_2 a late rebind response for A does not overwrite B', async () => {
+    const pendingRebind = deferred<ReturnType<typeof animeOf>>()
+    asMock(rebindAnime).mockReturnValue(pendingRebind.promise)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await wrapper.find('#rebind-bangumi-id').setValue('9599')
+    await wrapper.find('form.rebind-form').trigger('submit')
+    expect(rebindAnime).toHaveBeenCalledWith(1, 9599)
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    pendingRebind.resolve({ ...animeOf(1), bangumi_id: 9599 })
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 2')
+    expect((wrapper.find('#rebind-bangumi-id').element as HTMLInputElement).value).toBe('9502')
+    expect(wrapper.text()).not.toContain('重绑成功')
+    wrapper.unmount()
+  })
+
+  it('R22B-P1_2 delete/rebind/scan/edit are refused when the shown anime is not the route anime', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    // 路由变为无效 ID：load 报错但旧番剧 1 仍显示，页面数据与路由不一致。
+    routeHolder.route!.params.id = 'abc'
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 1')
+    await findButton(wrapper, '删除番剧')!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(deleteAnime).not.toHaveBeenCalled()
+    await wrapper.find('form.rebind-form').trigger('submit')
+    await flushPromises()
+    expect(rebindAnime).not.toHaveBeenCalled()
+    await findButton(wrapper, '扫描文件')!.trigger('click')
+    await flushPromises()
+    expect(scanAnime).not.toHaveBeenCalled()
+    await findButton(wrapper, '清理失效剧集')!.trigger('click')
+    await flushPromises()
+    expect(previewMissing).not.toHaveBeenCalled()
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('页面数据与当前番剧不一致')
+    wrapper.unmount()
+  })
+
+  it('R22B-P1_2 a normal single load, rebind and delete are unaffected', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    asMock(rebindAnime).mockResolvedValue({ ...animeOf(1), bangumi_id: 9599 })
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    expect(title(wrapper)).toBe('Anime 1')
+    expect(wrapper.text()).not.toContain('加载中')
+    expect(wrapper.findAll('.episode-tile')).toHaveLength(2)
+    await wrapper.find('#rebind-bangumi-id').setValue('9599')
+    await wrapper.find('form.rebind-form').trigger('submit')
+    await flushPromises()
+    expect(rebindAnime).toHaveBeenCalledWith(1, 9599)
+    expect(wrapper.text()).toContain('重绑成功')
+    await findButton(wrapper, '删除番剧')!.trigger('click')
+    await flushPromises()
+    expect(deleteAnime).toHaveBeenCalledWith(1)
+    wrapper.unmount()
+  })
+})
