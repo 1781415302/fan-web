@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import AnimeDetailView from './AnimeDetailView.vue'
-import api, { ApiError } from '../api'
+import api, { ApiError, TOKEN_STORAGE_KEY } from '../api'
 import {
   deleteMissing,
   getAnime,
@@ -364,3 +364,195 @@ describe('FWE missing episode cleanup', () => {
     wrapper.unmount()
   })
 })
+
+describe('R22-6 cross-tab session change invalidates the missing-episode cleanup preview', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    routeHolder.route!.params.id = '1'
+    asMock(getAnime).mockImplementation(async (id: number) => ({
+      id,
+      title: `Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 1,
+      cover: '',
+      summary: 'summary',
+      ep_count: 4,
+      file_path: 'dir',
+      created_at: '',
+    }))
+    asMock(listEpisodes).mockResolvedValue([ep3, ep4])
+    asMock(getAnimeProgress).mockResolvedValue([])
+    asMock(previewMissing).mockResolvedValue(ep3Preview)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  // 模拟另一标签页换号：直接改 localStorage（本页 Pinia 不变），可选地派发 storage 事件。
+  function otherTabSwitch(token: string | null, dispatch: boolean) {
+    const oldValue = window.localStorage.getItem(TOKEN_STORAGE_KEY)
+    if (token === null) window.localStorage.removeItem(TOKEN_STORAGE_KEY)
+    else window.localStorage.setItem(TOKEN_STORAGE_KEY, token)
+    if (dispatch) {
+      window.dispatchEvent(new StorageEvent('storage', { key: TOKEN_STORAGE_KEY, oldValue, newValue: token }))
+    }
+  }
+
+  it('R22-6 storage event from another tab drops the preview immediately and asks for a new preview', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    expect(findButton(wrapper, '确认清理')).toBeDefined()
+
+    otherTabSwitch('tok-b', true)
+    await flushPromises()
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(false)
+    expect(findButton(wrapper, '确认清理')).toBeUndefined()
+    expect(wrapper.text()).toContain('请重新预览')
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(deleteMissing).not.toHaveBeenCalled()
+
+    // 重新预览绑定新会话后可以正常清理。
+    asMock(deleteMissing).mockResolvedValue({ deleted: 1 })
+    await openPreview(wrapper)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    await flushPromises()
+    expect(deleteMissing).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('已清理 1 集失效剧集')
+    wrapper.unmount()
+  })
+
+  it('R22-6 unrelated storage events keep the preview', async () => {
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    window.localStorage.setItem('fan_web_theme', 'dark')
+    window.dispatchEvent(new StorageEvent('storage', { key: 'fan_web_theme', oldValue: null, newValue: 'dark' }))
+    window.dispatchEvent(new StorageEvent('storage', { key: TOKEN_STORAGE_KEY, oldValue: 'tok', newValue: 'tok' }))
+    await flushPromises()
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(true)
+    expect(findButton(wrapper, '确认清理')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('R22-6 localStorage clear() in another tab (key null) drops the preview', async () => {
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    window.localStorage.clear()
+    window.dispatchEvent(new StorageEvent('storage', { key: null }))
+    await flushPromises()
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('R22-6 silent session change (no event) is caught when opening the confirmation', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    otherTabSwitch('tok-b', false)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(deleteMissing).not.toHaveBeenCalled()
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(false)
+    expect(wrapper.text()).toContain('请重新预览')
+    wrapper.unmount()
+  })
+
+  it('R22-6 session change while the confirmation dialog is open is caught right before sending', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+      otherTabSwitch('tok-b', false)
+      return true
+    })
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(deleteMissing).not.toHaveBeenCalled()
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(false)
+    expect(wrapper.text()).toContain('请重新预览')
+    wrapper.unmount()
+  })
+
+  it('R22-6 logout in another tab (token removed) during the dialog also blocks sending', async () => {
+    vi.spyOn(window, 'confirm').mockImplementation(() => {
+      otherTabSwitch(null, false)
+      return true
+    })
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    await flushPromises()
+    expect(deleteMissing).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('R22-6 silent session change while cleanup is in flight: the response is not applied', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    const pendingDelete = deferred<{ deleted: number }>()
+    asMock(deleteMissing).mockReturnValue(pendingDelete.promise)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    expect(deleteMissing).toHaveBeenCalledTimes(1)
+    const listCalls = asMock(listEpisodes).mock.calls.length
+    otherTabSwitch('tok-b', false)
+    pendingDelete.resolve({ deleted: 1 })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已清理')
+    expect(asMock(listEpisodes).mock.calls.length).toBe(listCalls)
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(false)
+    expect(wrapper.text()).toContain('请重新预览')
+    expect(findButton(wrapper, '清理失效剧集')!.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('R22-6 silent session change while cleanup fails in flight: the old error is not applied', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await openPreview(wrapper)
+    const pendingDelete = deferred<{ deleted: number }>()
+    asMock(deleteMissing).mockReturnValue(pendingDelete.promise)
+    await findButton(wrapper, '确认清理')!.trigger('click')
+    otherTabSwitch('tok-b', false)
+    pendingDelete.reject(new ApiError(9999, '剧集已变化'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('剧集已变化')
+    expect(wrapper.text()).toContain('请重新预览')
+    wrapper.unmount()
+  })
+
+  it('R22-6 silent session change while the preview is loading: the late preview is dropped', async () => {
+    const latePreview = deferred<MissingPreview>()
+    asMock(previewMissing).mockReturnValue(latePreview.promise)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '清理失效剧集')!.trigger('click')
+    otherTabSwitch('tok-b', false)
+    latePreview.resolve(ep3Preview)
+    await flushPromises()
+    expect(wrapper.find('.cleanup-panel').exists()).toBe(false)
+    expect(findButton(wrapper, '确认清理')).toBeUndefined()
+    expect(findButton(wrapper, '清理失效剧集')!.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('R22-6 the storage listener is removed on unmount', async () => {
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    wrapper.unmount()
+    expect(removeSpy.mock.calls.some(([type]) => type === 'storage')).toBe(true)
+  })
+})
+

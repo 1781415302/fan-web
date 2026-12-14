@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { ApiError } from '../api'
+import { ApiError, TOKEN_STORAGE_KEY } from '../api'
 import {
   deleteAnime,
   deleteMissing,
@@ -48,6 +48,9 @@ const deletingMissing = ref(false)
 const cleanupError = ref('')
 const cleanupMessage = ref('')
 let cleanupGeneration = 0
+// 预览绑定发起预览时的持久化登录会话（与 api 请求拦截器同源，读 localStorage）：
+// 另一标签页换号/退出只改 localStorage、不改本页 Pinia，故打开确认、发送清理、响应回写前都要复核。
+let previewSessionToken: string | null = null
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
 // 提交前归一化为 0（后端 ep_count 为 int，无法绑定空字符串）。
 const editForm = reactive<{
@@ -169,6 +172,27 @@ async function handleDelete() {
   }
 }
 
+function currentSessionToken() {
+  return window.localStorage.getItem(TOKEN_STORAGE_KEY)
+}
+
+function isPreviewSessionCurrent(token: string | null) {
+  return currentSessionToken() === token
+}
+
+// 会话已不是预览时的会话：立即作废旧预览并要求重新预览。
+function dropPreviewForSessionChange() {
+  invalidateMissingPreview()
+  cleanupError.value = '登录会话已变化，请重新预览'
+}
+
+// 另一标签页修改了登录 token（含 clear() 时 key 为 null）：与预览绑定的会话不同即作废。
+function handleStorage(event: StorageEvent) {
+  if (event.key !== null && event.key !== TOKEN_STORAGE_KEY) return
+  if (!missingPreview.value && !previewingMissing.value && !deletingMissing.value) return
+  if (!isPreviewSessionCurrent(previewSessionToken)) dropPreviewForSessionChange()
+}
+
 function invalidateMissingPreview() {
   cleanupGeneration += 1
   missingPreview.value = null
@@ -183,13 +207,17 @@ async function handlePreviewMissing() {
   invalidateMissingPreview()
   const generation = cleanupGeneration
   const id = animeId.value
+  const sessionToken = currentSessionToken()
+  previewSessionToken = sessionToken
   previewingMissing.value = true
   try {
     const preview = await previewMissing(id)
     if (generation !== cleanupGeneration) return
+    if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
     missingPreview.value = preview
   } catch (e: unknown) {
     if (generation !== cleanupGeneration) return
+    if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
     cleanupError.value = e instanceof ApiError ? e.message : '预览失效剧集失败'
   } finally {
     if (generation === cleanupGeneration) previewingMissing.value = false
@@ -199,6 +227,8 @@ async function handlePreviewMissing() {
 async function handleDeleteMissing() {
   const preview = missingPreview.value
   if (!preview || preview.items.length === 0 || deletingMissing.value || previewingMissing.value) return
+  const sessionToken = previewSessionToken
+  if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
   if (
     !window.confirm(
       `确定清理这 ${preview.items.length} 集失效剧集吗？只删除数据库中的剧集记录、观看进度和待同步队列，磁盘文件不受影响。`,
@@ -206,6 +236,8 @@ async function handleDeleteMissing() {
   ) {
     return
   }
+  // 确认框打开期间会话可能已在别的标签页变化：紧邻发送再复核一次。
+  if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
   const generation = cleanupGeneration
   const id = animeId.value
   deletingMissing.value = true
@@ -219,12 +251,14 @@ async function handleDeleteMissing() {
       preview.items.map((item) => item.episode_id),
     )
     if (generation !== cleanupGeneration) return
+    if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
     missingPreview.value = null
     await load()
     if (generation !== cleanupGeneration) return
     cleanupMessage.value = `已清理 ${result.deleted} 集失效剧集`
   } catch (e: unknown) {
     if (generation !== cleanupGeneration) return
+    if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
     // 失败（含快照冲突）后旧预览作废，必须重新预览。
     missingPreview.value = null
     cleanupError.value = `${e instanceof ApiError ? e.message : '清理失效剧集失败'}，请重新预览`
@@ -307,6 +341,9 @@ watch(
 )
 // 会话变更（换号、退出）后清理预览作废。
 watch([() => authStore.token, () => authStore.user?.id], () => invalidateMissingPreview())
+// 跨标签页会话变化只体现在 localStorage，经 storage 事件感知。
+onMounted(() => window.addEventListener('storage', handleStorage))
+onBeforeUnmount(() => window.removeEventListener('storage', handleStorage))
 </script>
 
 <template>
