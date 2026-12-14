@@ -246,6 +246,7 @@ void main() {
   _manualWatchedTests();
   _episodePickerTests();
   _fwpTests();
+  _r22Tests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -3289,6 +3290,213 @@ void _fwpTests() {
       await tester.pumpWidget(const SizedBox());
       await _settleIo(tester);
       expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+/// R22-1 共用起步：本地缓存 200、服务端 500；远端 GET 超时后从 200 起播，再放行迟到的 500。
+Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)>
+_r22LateRemoteStart(WidgetTester tester) async {
+  final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+  final natives = _Natives(
+    animeApi: _pickerAnimeApi(),
+    progressApi: progress,
+    downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+    initialPrefs: {
+      'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+    },
+  );
+  final harness = await _mountWatchRoute(
+    tester,
+    natives: natives,
+    expectPlaying: false,
+  );
+  final config = _routeConfig(100, episodeNumber: 1);
+  final player = natives.players.single;
+  await _elapse(tester, const Duration(milliseconds: 900));
+  expect(player.opened.single.start, const Duration(seconds: 200));
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(const Duration(seconds: 200));
+  await _settleIo(tester);
+  expect(harness.stateOf(config).isRestoring, isFalse);
+  expect(harness.stateOf(config).isPlaying, isTrue);
+
+  progress.remotePositions[100] = 500;
+  progress.progressGate!.complete();
+  await _settleIo(tester);
+  expect(_resumeRecords(natives).single['position'], 500);
+  expect(harness.stateOf(config).position, const Duration(seconds: 200));
+  final notifier = harness.container.read(playerProvider(config).notifier);
+  return (harness, progress, notifier);
+}
+
+void _r22Tests() {
+  group('R22-1 迟到远端断点保护', () {
+    testWidgets('R22-1 复现：缓存 200/服务端 500，超时从 200 起播，迟到 500 后播到 208 暂停不上报 208', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22LateRemoteStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(seconds: 208));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      // 不得向服务端发送低于 500 的位置，确认缓存仍为 500，也不留待发记录。
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position > 0),
+        isEmpty,
+      );
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+
+      // 接近但未达到 500（498）同样不写。
+      player.setPosition(const Duration(seconds: 498));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position > 0),
+        isEmpty,
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+      // 退出（释放时的末次保存）也不写低位置。
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position > 0),
+        isEmpty,
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 500);
+    });
+
+    testWidgets('R22-1 主动回看：迟到 500 后 seek 到 100，暂停正常上报 100 及之后', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22LateRemoteStart(tester);
+      final player = harness.natives.players.single;
+      await notifier.seek(const Duration(seconds: 100));
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 100),
+        hasLength(1),
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 100);
+
+      player.setPosition(const Duration(seconds: 130));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 130),
+        hasLength(1),
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 130);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('R22-1 迟到前已主动回看：迟到 500 不建立保护，回看位置照常上报', (tester) async {
+      final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+        initialPrefs: {
+          'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+        },
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.single;
+      await _elapse(tester, const Duration(milliseconds: 900));
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 200));
+      await _settleIo(tester);
+      final notifier = harness.container.read(playerProvider(config).notifier);
+      // 用户先回看到 50，迟到的 500 才到达。
+      await notifier.seek(const Duration(seconds: 50));
+      await _settleIo(tester, 2);
+      progress.remotePositions[100] = 500;
+      progress.progressGate!.complete();
+      await _settleIo(tester);
+
+      player.setPosition(const Duration(seconds: 60));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 60),
+        hasLength(1),
+      );
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('R22-1 自然播放追上 500 后恢复正常上报', (tester) async {
+      final (harness, progress, notifier) = await _r22LateRemoteStart(tester);
+      final player = harness.natives.players.single;
+      player.setPosition(const Duration(seconds: 500));
+      await _settleIo(tester, 2);
+      player.setPosition(const Duration(seconds: 510));
+      await _settleIo(tester, 2);
+      await notifier.pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position == 510),
+        hasLength(1),
+      );
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position < 500),
+        isEmpty,
+      );
+      expect(_resumeRecords(harness.natives).single['position'], 510);
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
+    });
+
+    testWidgets('R22-1 换集不泄漏：旧集保护不影响新集上报', (tester) async {
+      final (harness, progress, _) = await _r22LateRemoteStart(tester);
+      final natives = harness.natives;
+      // 关闭遮住底部按钮的「已恢复到」提示。
+      ScaffoldMessenger.of(
+        tester.element(find.byType(PlayerScreen)),
+      ).removeCurrentSnackBar();
+      await _settleIo(tester);
+      expect(_controlsOpacity(tester), 1);
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(tester.takeException(), isNull);
+      expect(natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+      // 旧集切走时（受保护）不写低于 500 的位置。
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.position > 0),
+        isEmpty,
+      );
+
+      final config = _routeConfig(105, episodeNumber: 5);
+      final second = natives.players.last;
+      second.durationController.add(const Duration(minutes: 24));
+      second.setPosition(const Duration(seconds: 30));
+      await _settleIo(tester, 2);
+      await harness.container.read(playerProvider(config).notifier).pause();
+      await _settleIo(tester);
+      expect(
+        progress.reports.where((c) => c.episodeId == 105 && c.position == 30),
+        hasLength(1),
+      );
+      expect(tester.takeException(), isNull);
+
+      await harness.unmount();
     });
   });
 }

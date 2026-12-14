@@ -289,6 +289,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// 屏蔽所有自动进度写（含短暂停、切集、释放）；播放自然完成仍可上报已看。
   int? _autoWriteBlockedUntil;
 
+  /// 超时后迟到、且领先当前播放位置的远端断点（秒）：实际位置达到它或用户主动 seek
+  /// 成功前屏蔽自动进度写（含暂停、定时器、切集、释放），避免较小位置覆盖服务端断点；
+  /// 播放自然完成仍可上报已看。只属于本会话（本集本身份），不跨集/跨会话。
+  int? _lateRemoteFloor;
+
   /// 自动保存失败只提示一次，避免定时器反复弹出。
   bool _autoSaveFailureNotified = false;
 
@@ -545,6 +550,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
   ) async {
     final episodeId = config.episodeId;
     final revision = snapshot?.revision ?? 0;
+    // 请求发出时的用户 seek 序号：迟到前用户已主动调整进度则不再保护远端断点。
+    final seekSeq = _seekSeq;
     final request = _progressApi.getEpisodeProgress(episodeId);
     final EpisodeProgress remote;
     try {
@@ -552,7 +559,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     } on TimeoutException {
       unawaited(
         request.then<void>(
-          (late) => _acceptLateRemote(outbox, stamp, late, revision),
+          (late) => _acceptLateRemote(outbox, stamp, late, revision, seekSeq),
           onError: (Object _, StackTrace _) {},
         ),
       );
@@ -600,16 +607,37 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
   }
 
-  /// 超时后迟到的远端断点：只更新确认缓存与已看状态，不再定位。
+  /// 超时后迟到的远端断点：只更新确认缓存与已看状态，不再定位；领先当前播放位置时
+  /// 登记保护，防止随后的自动上报用较小位置覆盖服务端断点。
   Future<void> _acceptLateRemote(
     ProgressOutbox outbox,
     SessionStamp stamp,
     EpisodeProgress remote,
     int revision,
+    int seekSeq,
   ) async {
     await _acceptRemote(outbox, stamp, remote, revision);
-    if (remote.watched && _mayApplyAsyncResult() && !state.isWatched) {
+    if (!_mayApplyAsyncResult()) {
+      return;
+    }
+    if (_seekSeq == seekSeq) {
+      _protectLateRemote(remote.position);
+    }
+    if (remote.watched && !state.isWatched) {
       _setState(state.copyWith(isWatched: true));
+    }
+  }
+
+  void _protectLateRemote(int remotePosition) {
+    final current = state.isRestoring
+        ? _savedPosition
+        : state.position.inSeconds;
+    if (remotePosition <= current) {
+      return;
+    }
+    final floor = _lateRemoteFloor;
+    if (floor == null || remotePosition > floor) {
+      _lateRemoteFloor = remotePosition;
     }
   }
 
@@ -869,6 +897,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
         position.inSeconds >= blockedUntil - 2) {
       // 实际位置已追上原断点：解除自动进度写屏蔽。
       _autoWriteBlockedUntil = null;
+    }
+    final lateFloor = _lateRemoteFloor;
+    if (lateFloor != null &&
+        !state.isRestoring &&
+        position.inSeconds >= lateFloor) {
+      // 自然播放已达到迟到的远端断点：恢复正常上报。
+      _lateRemoteFloor = null;
     }
     _setState(state.copyWith(position: position));
   }
@@ -1300,6 +1335,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
       }
       // 用户主动 seek 成功：解除恢复失败后的自动进度写屏蔽（失败不解锁）。
       _autoWriteBlockedUntil = null;
+      // 主动 seek（含回看）成功同样解除迟到远端断点保护。
+      _lateRemoteFloor = null;
       _setState(state.copyWith(position: target, isCompleted: false));
     } catch (_) {
       if (_disposed || _disposing) {
@@ -1527,6 +1564,10 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
     // 恢复失败回退从头播：追上原断点或主动 seek 成功前不写（自然完成仍可上报已看）。
     if (_autoWriteBlockedUntil != null && !forceWatched) {
+      return Future<bool>.value(true);
+    }
+    // 迟到远端断点领先当前位置：达到它或主动 seek 成功前不写（自然完成仍可上报已看）。
+    if (_lateRemoteFloor != null && !forceWatched) {
       return Future<bool>.value(true);
     }
     return _persistProgress(
