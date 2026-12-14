@@ -443,7 +443,13 @@ class AuthNotifier extends Notifier<AuthState> {
       );
     }
     final storageCleared = _enqueueStorage(() async {
-      if (epoch != _ownerEpoch) {
+      // 期间已有新身份接管（init/login 递增纪元）时，仅当持久化票据仍是本次
+      // 登出的原身份才清除：新登录可能随后失败而从未落盘，不能因纪元变化跳过
+      // 清理让原身份在重启后复活；新身份已落盘的凭据（票据已不同）不受影响。
+      if (epoch != _ownerEpoch &&
+          (token == null ||
+              token.isEmpty ||
+              _preferences.getString(fanWebTokenKey) != token)) {
         return;
       }
       await _removeKey(fanWebTokenKey);

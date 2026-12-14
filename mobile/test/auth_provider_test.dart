@@ -641,6 +641,131 @@ void main() {
       expectUser8Session();
     });
 
+    group('R22-3 主动登出后立即登录新身份：原身份持久化凭据必须清除', () {
+      // 登录 A，并让登出请求挂起在途。
+      Future<void> loginAWithPendingLogout() async {
+        await notifierOf().init();
+        await settle();
+        expect(stateOf().user?.id, 7);
+        expect(preferences.getString(fanWebTokenKey), token);
+        gated.logoutGate = Completer<void>();
+      }
+
+      // 登出 A 后、其持久化清理执行前（同一同步段内）立即登录 B。
+      (Future<void>, Future<void>) logoutAThenLoginB(
+        String server,
+        String username,
+        String password,
+      ) {
+        final loggingOut = notifierOf().logout();
+        final loggingIn = notifierOf().login(server, username, password);
+        // 登出清理已入链但尚未执行，持久化凭据仍是 A。
+        expect(preferences.getString(fanWebTokenKey), token);
+        return (loggingOut, loggingIn);
+      }
+
+      Future<void> finishLogout(Future<void> loggingOut) async {
+        gated.logoutGate!.complete();
+        await loggingOut;
+        await settle();
+      }
+
+      // 模拟 App 重启：新容器重新 init，me 接口仍认 A 的旧票据。
+      Future<void> reinit({required User me}) async {
+        scoped.dispose();
+        scoped = buildScoped(preferences);
+        gated.meUser = me;
+        await notifierOf().init();
+        await settle();
+      }
+
+      void expectAGone() {
+        expect(preferences.getString(fanWebTokenKey), isNull);
+        expect(preferences.getString(fanWebUserSnapshotKey), isNull);
+      }
+
+      test('R22-3 新登录健康检查失败：重启后不恢复 A', () async {
+        await loginAWithPendingLogout();
+        gated.healthGate = Completer<bool>()..complete(false);
+        final (loggingOut, loggingIn) = logoutAThenLoginB(
+          serverB,
+          'user8',
+          'secret',
+        );
+        await expectLater(loggingIn, throwsA(isA<ApiException>()));
+        await finishLogout(loggingOut);
+        expect(stateOf().status, AuthStatus.unauthenticated);
+        expectAGone();
+
+        await reinit(me: snapshot);
+        expect(stateOf().status, AuthStatus.unauthenticated);
+        expect(stateOf().stamp, isNull);
+      });
+
+      test('R22-3 新登录认证失败（密码错误）：重启后不恢复 A', () async {
+        await loginAWithPendingLogout();
+        gated.gateLogin = true;
+        final (loggingOut, loggingIn) = logoutAThenLoginB(
+          serverUrl,
+          'user8',
+          'wrong',
+        );
+        await waitUntil(() => gated.loginGates.length == 1);
+        gated.loginGates.single.completeError(
+          const ApiException(2003, '用户名或密码错误'),
+        );
+        await expectLater(loggingIn, throwsA(isA<ApiException>()));
+        await finishLogout(loggingOut);
+        expectAGone();
+
+        await reinit(me: snapshot);
+        expect(stateOf().status, AuthStatus.unauthenticated);
+        expect(stateOf().stamp, isNull);
+      });
+
+      test('R22-3 新登录 HTTP 401：重启后不恢复 A', () async {
+        await loginAWithPendingLogout();
+        gated.gateLogin = true;
+        final (loggingOut, loggingIn) = logoutAThenLoginB(
+          serverUrl,
+          'user8',
+          'secret',
+        );
+        await waitUntil(() => gated.loginGates.length == 1);
+        gated.loginGates.single.completeError(
+          _dioError(DioExceptionType.badResponse, statusCode: 401),
+        );
+        await expectLater(loggingIn, throwsA(isA<DioException>()));
+        await finishLogout(loggingOut);
+        expectAGone();
+
+        await reinit(me: snapshot);
+        expect(stateOf().status, AuthStatus.unauthenticated);
+        expect(stateOf().stamp, isNull);
+      });
+
+      test('R22-3 新登录成功：B 凭据保留，重启恢复 B 而非 A', () async {
+        await loginAWithPendingLogout();
+        final (loggingOut, loggingIn) = logoutAThenLoginB(
+          serverUrl,
+          'user8',
+          'secret',
+        );
+        await loggingIn;
+        expectUser8Session();
+        await finishLogout(loggingOut);
+        expectUser8Session();
+
+        await reinit(me: user8);
+        final state = stateOf();
+        expect(state.status, AuthStatus.authenticated);
+        expect(state.user?.id, 8);
+        expect(state.token, 'token-8');
+        expect(state.isSessionDegraded, isFalse);
+        expect(preferences.getString(fanWebTokenKey), 'token-8');
+      });
+    });
+
     test('健康检查期间意图已变：旧登录不再发送登录请求', () async {
       gated.healthGate = Completer<bool>();
       final staleHealth = gated.healthGate!;
