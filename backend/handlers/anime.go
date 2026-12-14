@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -665,6 +666,8 @@ func (h *AnimeHandler) Confirm(c *gin.Context) {
 
 // inboxCommitRequest commitInboxFiles 的入参：Dir 须已经 services.NormalizeRelDir 归一。
 type inboxCommitRequest struct {
+	// Context 本次请求的上下文（Confirm/AssistMatch 显式传 c.Request.Context()）；nil 视同 context.Background()。
+	Context       context.Context
 	BangumiID     int
 	Dir           string
 	FileNames     []string
@@ -674,6 +677,19 @@ type inboxCommitRequest struct {
 	// TrustedBindings 非空时（配合 TrustedTarget）追加 services.WithTrustedBindings：
 	// 提交沿用同一次请求预览得出的章节绑定，归属与快照校验照常进行。
 	TrustedBindings []matching.EpisodeBinding
+}
+
+// planInbox 收件箱确认/辅助匹配共用的只读计划（契约 4.1，供 FA4/FA5 调用）：
+// anime 必传，ID=0 仅预览；核对全批覆盖、偏移、重复号/章节、既有占号、归属及快照，不写数据库。
+// FW_STAGE0：契约骨架，尚未实现，由 FA4 接管。
+func (h *AnimeHandler) planInbox(req inboxCommitRequest, anime *models.Anime) (scanV2Plan, *inboxCommitError) {
+	_ = req
+	_ = anime
+	return scanV2Plan{}, &inboxCommitError{
+		code:    utils.CodeInternal,
+		reason:  confirmReasonUpstream,
+		message: "FW_STAGE0: planInbox 尚未实现",
+	}
 }
 
 // inboxCommitResult commitInboxFiles 成功提交后的结果。

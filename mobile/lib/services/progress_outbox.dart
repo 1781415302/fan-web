@@ -6,6 +6,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api_client.dart';
 import '../api/progress_api.dart';
+import '../models/anime.dart';
+import '../models/session_stamp.dart';
 import '../providers/anime_provider.dart';
 import '../providers/auth_provider.dart';
 
@@ -70,6 +72,44 @@ class ProgressOutbox {
 
   /// 写入一条待同步记录。如果同一身份键已存在，取 watched 逻辑或，
   /// position 取更新时间更新的那条。
+  /// 自动上报唯一持久化入口（契约 4.9）：入队与实际写前核对归属；失效 false、成功落盘 true，
+  /// 存储拒绝抛 StateError。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FQ1 接管。
+  Future<bool> persist(SessionStamp owner, PendingProgress record) {
+    throw UnimplementedError('FW_STAGE0: ProgressOutbox.persist 尚未实现');
+  }
+
+  /// 后台单集补报：成功确认本次发送 watched=true 才返回 true，其余 false，不抛网络错误（契约 4.9）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FQ1 接管。
+  Future<bool> flushEpisode(SessionStamp owner, int episodeId) {
+    throw UnimplementedError('FW_STAGE0: ProgressOutbox.flushEpisode 尚未实现');
+  }
+
+  /// 仅本地合并已看并保留断点，不创建 pending（契约 4.9）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FQ1 接管。
+  Future<void> rememberWatched(SessionStamp owner, int episodeId) {
+    throw UnimplementedError('FW_STAGE0: ProgressOutbox.rememberWatched 尚未实现');
+  }
+
+  /// 并发 GET 前读取本地快照：优先 pending，否则最近确认缓存；无历史返回 (null,false,0)（契约 4.9）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FQ1 接管。
+  Future<({PendingProgress? local, bool pending, int revision})> snapshot(
+    SessionStamp owner,
+    int episodeId,
+  ) {
+    throw UnimplementedError('FW_STAGE0: ProgressOutbox.snapshot 尚未实现');
+  }
+
+  /// 存储链内 CAS 接受远端进度：版本不同、有 pending、身份变化均 false（契约 4.9）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FQ1 接管。
+  Future<bool> acceptRemote(
+    SessionStamp owner,
+    EpisodeProgress progress,
+    int revision,
+  ) {
+    throw UnimplementedError('FW_STAGE0: ProgressOutbox.acceptRemote 尚未实现');
+  }
+
   Future<void> save(PendingProgress record) => _enqueueStorage(() async {
     final all = _loadAll();
     final existing = all[record.identityKey];

@@ -97,6 +97,30 @@ class DownloadNotifier extends Notifier<Map<DownloadKey, DownloadTaskState>> {
     return _downloader.localFilePath(serverUrl, episodeId);
   }
 
+  /// 同一个索引恢复 Future；恢复失败为 StateError（契约 4.10）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FD3 接管。
+  Future<void> get ready {
+    throw UnimplementedError('FW_STAGE0: DownloadNotifier.ready 尚未实现');
+  }
+
+  /// 当前服务器的下载条目：按番剧 ID、集号、行 ID 升序，排除 idle，每键一行且已完成优先（契约 4.10）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FD3 接管。
+  List<DownloadEntry> entriesFor(String serverUrl) {
+    throw UnimplementedError('FW_STAGE0: DownloadNotifier.entriesFor 尚未实现');
+  }
+
+  /// 仅重试本次运行内 failed 的任务（契约 4.10）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FD3 接管。
+  Future<void> retry(DownloadKey key) {
+    throw UnimplementedError('FW_STAGE0: DownloadNotifier.retry 尚未实现');
+  }
+
+  /// 指定番剧在本服已命中文件的剧集（契约 4.10）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FD3 接管。
+  List<Episode> localEpisodes(String serverUrl, int animeId) {
+    throw UnimplementedError('FW_STAGE0: DownloadNotifier.localEpisodes 尚未实现');
+  }
+
   // 引擎经回调推状态更新；回调写 state 前必须判 disposed
   // （仿 player_provider 的 _setState 守卫）。
   void _onEngineState(DownloadKey key, DownloadTaskState next) {

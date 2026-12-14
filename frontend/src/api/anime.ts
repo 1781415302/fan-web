@@ -61,6 +61,31 @@ export async function rebindAnime(id: number, bangumiId: number): Promise<Anime>
   return unwrap(response)
 }
 
+// 管理员清理失效剧集（契约 4.1 C1）：预览只列磁盘上明确不存在的剧集行，删除须携带预览 revision 与全部 ID。
+export type MissingItem = {
+  episode_id: number
+  ep_number: number
+  file_name: string
+  progress_count: number
+  pending_count: number
+}
+
+export type MissingPreview = { anime_id: number; revision: string; items: MissingItem[] }
+
+// FW_STAGE0：契约骨架，尚未实现，由 FE1 接管。
+export async function previewMissing(_id: number): Promise<MissingPreview> {
+  throw new Error('FW_STAGE0: previewMissing 尚未实现')
+}
+
+// FW_STAGE0：契约骨架，尚未实现，由 FE1 接管。
+export async function deleteMissing(
+  _id: number,
+  _revision: string,
+  _episodeIds: number[],
+): Promise<{ deleted: number }> {
+  throw new Error('FW_STAGE0: deleteMissing 尚未实现')
+}
+
 export async function listEpisodes(animeId: number): Promise<Episode[]> {
   const response = await api.get<ApiResponse<Episode[]>>(`/animes/${animeId}/episodes`)
   return unwrap(response)

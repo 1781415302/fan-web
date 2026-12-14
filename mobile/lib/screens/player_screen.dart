@@ -23,6 +23,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     required this.episodeId,
     this.animeTitle,
     this.episodeNumber,
+    this.localOnly = false,
     super.key,
   });
 
@@ -30,6 +31,9 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final int episodeId;
   final String? animeTitle;
   final int? episodeNumber;
+
+  /// 来自下载页时为 true：只播放本地文件（契约 4.11），由 FP2 接管实现。
+  final bool localOnly;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();

@@ -1,5 +1,7 @@
 import 'package:dio/dio.dart';
 
+import '../models/session_stamp.dart';
+
 typedef UnauthorizedCallback = void Function();
 
 class ApiException implements Exception {
@@ -48,6 +50,12 @@ class ApiClient {
 
   void setToken(String? token) {
     _token = token;
+  }
+
+  /// 当前规范 baseUrl 与 token 是否仍属于 stamp（契约 4.8）；代次由 AuthState 校验。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FM3 接管。
+  bool matchesSession(SessionStamp stamp) {
+    throw UnimplementedError('FW_STAGE0: ApiClient.matchesSession 尚未实现');
   }
 
   static String normalizeServerUrl(String serverUrl) {

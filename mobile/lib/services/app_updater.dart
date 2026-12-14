@@ -63,6 +63,21 @@ bool isNewerVersion(String current, String latest) {
   return false;
 }
 
+/// 从 GitHub Releases 列表元素中选出本端（Android APK）最高正式版（契约 4.5）；坏结构抛 FormatException。
+/// FW_STAGE0：契约骨架，尚未实现，由 FJ1 接管。
+UpdateCheckResult selectAppRelease(
+  String currentVersion,
+  List<Object?> releases,
+) {
+  throw UnimplementedError('FW_STAGE0: selectAppRelease 尚未实现');
+}
+
+/// 用注入的 dio 分页读取 Releases 列表并选择本端版本（契约 4.5）；借用 dio，不关闭。
+/// FW_STAGE0：契约骨架，尚未实现，由 FJ1 接管。
+Future<UpdateCheckResult> fetchAppReleases(String currentVersion, Dio dio) {
+  throw UnimplementedError('FW_STAGE0: fetchAppReleases 尚未实现');
+}
+
 Future<UpdateCheckResult> checkAppUpdate(String currentVersion) async {
   final dio = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 10),

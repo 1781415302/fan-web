@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api_client.dart';
 import '../api/auth_api.dart';
+import '../models/session_stamp.dart';
 import '../models/user.dart';
 import '../services/progress_outbox.dart';
 import 'anime_provider.dart';
@@ -28,6 +29,7 @@ class AuthState {
     this.token,
     this.serverUrl,
     this.isSessionDegraded = false,
+    this.generation = 0,
   });
 
   const AuthState.initial() : this(status: AuthStatus.initial);
@@ -37,16 +39,22 @@ class AuthState {
     required String token,
     required String serverUrl,
     bool isSessionDegraded = false,
+    int generation = 0,
   }) : this(
          status: AuthStatus.authenticated,
          user: user,
          token: token,
          serverUrl: serverUrl,
          isSessionDegraded: isSessionDegraded,
+         generation: generation,
        );
 
-  const AuthState.unauthenticated({String? serverUrl})
-    : this(status: AuthStatus.unauthenticated, serverUrl: serverUrl);
+  const AuthState.unauthenticated({String? serverUrl, int generation = 0})
+    : this(
+        status: AuthStatus.unauthenticated,
+        serverUrl: serverUrl,
+        generation: generation,
+      );
 
   final AuthStatus status;
   final User? user;
@@ -54,12 +62,22 @@ class AuthState {
   final String? serverUrl;
   final bool isSessionDegraded;
 
+  /// 会话代次（契约 4.8）：由 AuthNotifier 单调递增，仅内存，不持久化；initial 固定 0。
+  final int generation;
+
+  /// 当前会话快照（契约 4.8）：仅 authenticated 且字段合法才返回，降级登录有效。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FM2 接管。
+  SessionStamp? get stamp {
+    throw UnimplementedError('FW_STAGE0: AuthState.stamp 尚未实现');
+  }
+
   AuthState copyWith({
     AuthStatus? status,
     User? user,
     String? token,
     String? serverUrl,
     bool? isSessionDegraded,
+    int? generation,
   }) {
     return AuthState(
       status: status ?? this.status,
@@ -67,8 +85,15 @@ class AuthState {
       token: token ?? this.token,
       serverUrl: serverUrl ?? this.serverUrl,
       isSessionDegraded: isSessionDegraded ?? this.isSessionDegraded,
+      generation: generation ?? this.generation,
     );
   }
+}
+
+/// 逐项核对 state 当前会话是否仍为 stamp 所属会话（契约 4.8）。
+/// FW_STAGE0：契约骨架，尚未实现，由 FM2 接管。
+bool ownsSession(AuthState state, SessionStamp stamp) {
+  throw UnimplementedError('FW_STAGE0: ownsSession 尚未实现');
 }
 
 final apiClientProvider = Provider<ApiClient>((ref) {

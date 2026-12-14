@@ -365,6 +365,9 @@ type scanOptions struct {
 	// trustedBindings 非 nil 时（仅配合 trustedTarget）：未关联文件直接采用同一次请求预览得出的章节绑定，
 	// 不再重新解释章节；仍须逐个文件命中绑定，且照常经过归属过滤、查重与 Reconcile 快照校验。
 	trustedBindings []matching.EpisodeBinding
+	// stage0Unimplemented 非空时 ScanForAnime 直接返回该错误：契约骨架阶段的新选项尚未实现，
+	// 禁止静默忽略后返回假成功。由 FA3 实现对应选项后移除。
+	stage0Unimplemented string
 }
 
 // errEpisodeOffsetNotApplicable 偏移适用性不满足时的说明（包装 ErrMatchReviewRequired）。
@@ -420,6 +423,40 @@ func WithTrustedBindings(bindings []matching.EpisodeBinding) ScanOption {
 	}
 }
 
+// WithScopedImport 限定导入模式（Confirm、Assist 提交和预览）：必须同时给非空 WithOnlyFiles；
+// 只解释指定的新文件，目标在盘旧行原值保留（契约 4.1）。
+// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管；当前传入即令 ScanForAnime 返回未实现错误。
+func WithScopedImport() ScanOption {
+	return func(o *scanOptions) {
+		o.stage0Unimplemented = "FW_STAGE0: WithScopedImport 尚未实现"
+	}
+}
+
+// WithScanContext 指定本次扫描的上下文，只在本次 openMatchingSession 使用；
+// nil 兼容旧入口用 context.Background()（契约 4.1）。
+// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管；当前传入即令 ScanForAnime 返回未实现错误。
+func WithScanContext(ctx context.Context) ScanOption {
+	_ = ctx
+	return func(o *scanOptions) {
+		o.stage0Unimplemented = "FW_STAGE0: WithScanContext 尚未实现"
+	}
+}
+
+// PresentVideoFiles 复用 listPresentVideoFiles 返回目录内完整排序的视频文件名（契约 4.1）。
+// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管。
+func (s *ScannerService) PresentVideoFiles(dir string) ([]string, error) {
+	_ = dir
+	return nil, errors.New("FW_STAGE0: PresentVideoFiles 尚未实现")
+}
+
+// MissingFiles 逐个旧 basename 复核，返回明确不存在的剧集 ID（升序）（契约 4.1）。
+// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管。
+func (s *ScannerService) MissingFiles(dir string, existing []models.Episode) ([]int64, error) {
+	_ = dir
+	_ = existing
+	return nil, errors.New("FW_STAGE0: MissingFiles 尚未实现")
+}
+
 // episodeOffsetApplicable 偏移适用性：被平移（NumberSingle）文件的原始集号必须全部 > epCount（epCount>0）。
 func episodeOffsetApplicable(g matching.Group, epCount int) bool {
 	if epCount <= 0 {
@@ -470,6 +507,9 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 	}
 	if s == nil {
 		return empty, fmt.Errorf("ScannerService 为空")
+	}
+	if options.stage0Unimplemented != "" {
+		return empty, errors.New(options.stage0Unimplemented)
 	}
 	if s.matching == nil {
 		return empty, fmt.Errorf("ScanForAnime 需要 MatchingRuntime（v2）")

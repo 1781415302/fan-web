@@ -26,15 +26,9 @@ func GetProgress(userID, episodeID int64) (*models.WatchProgress, error) {
 	return progress, nil
 }
 
-// UpsertProgress 写入观看进度。watched 字段不可逆：一旦为 true，
-// 后续上报 watched=false 不会降级。position=0 且已有正进度时保留原值，
-// 避免播放器销毁瞬间的 0 哨兵覆盖断点；首次 INSERT 的 0 仍会写入。
-func UpsertProgress(userID, episodeID int64, position int, watched bool) error {
-	watchedValue := 0
-	if watched {
-		watchedValue = 1
-	}
-	_, err := DB.Exec(`
+// progressUpsertSQL 观看进度写入的唯一 SQL（契约 4.4）：UpsertProgress 与事务版写入共用，
+// 禁止另写第二份进度规则。参数依次为 user_id、episode_id、position、watched(0/1)。
+const progressUpsertSQL = `
 		INSERT INTO watch_progress (user_id, episode_id, position, watched, updated_at)
 		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(user_id, episode_id) DO UPDATE SET
@@ -45,7 +39,17 @@ func UpsertProgress(userID, episodeID int64, position int, watched bool) error {
 			END,
 			watched = MAX(watch_progress.watched, excluded.watched),
 			updated_at = excluded.updated_at
-	`, userID, episodeID, position, watchedValue)
+	`
+
+// UpsertProgress 写入观看进度。watched 字段不可逆：一旦为 true，
+// 后续上报 watched=false 不会降级。position=0 且已有正进度时保留原值，
+// 避免播放器销毁瞬间的 0 哨兵覆盖断点；首次 INSERT 的 0 仍会写入。
+func UpsertProgress(userID, episodeID int64, position int, watched bool) error {
+	watchedValue := 0
+	if watched {
+		watchedValue = 1
+	}
+	_, err := DB.Exec(progressUpsertSQL, userID, episodeID, position, watchedValue)
 	return err
 }
 

@@ -27,10 +27,17 @@ export '../models/playback_interaction.dart'
 
 @immutable
 class PlayerLaunchInfo {
-  const PlayerLaunchInfo({this.animeTitle, this.episodeNumber});
+  const PlayerLaunchInfo({
+    this.animeTitle,
+    this.episodeNumber,
+    this.localOnly = false,
+  });
 
   final String? animeTitle;
   final int? episodeNumber;
+
+  /// 来自下载页时为 true：只播放本地文件（契约 4.11）。
+  final bool localOnly;
 }
 
 @immutable
@@ -43,6 +50,7 @@ class PlayerConfig {
     required this.token,
     this.animeTitle,
     this.episodeNumber,
+    this.localOnly = false,
   });
 
   final int animeId;
@@ -52,6 +60,9 @@ class PlayerConfig {
   final String token;
   final String? animeTitle;
   final int? episodeNumber;
+
+  /// 只播放本地文件（契约 4.11）；参与 ==/hashCode。
+  final bool localOnly;
 
   // 注意(P8):family 身份只由 animeId + episodeId + userId + serverUrl 决定,
   // token 为易变的一次性构造参数,不纳入 ==/hashCode,避免刷新后被误判为不同 provider 实例。
@@ -63,7 +74,8 @@ class PlayerConfig {
         other.userId == userId &&
         other.serverUrl == serverUrl &&
         other.animeTitle == animeTitle &&
-        other.episodeNumber == episodeNumber;
+        other.episodeNumber == episodeNumber &&
+        other.localOnly == localOnly;
   }
 
   @override
@@ -74,6 +86,7 @@ class PlayerConfig {
     serverUrl,
     animeTitle,
     episodeNumber,
+    localOnly,
   );
 }
 

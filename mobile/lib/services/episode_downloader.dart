@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../api/media_api.dart';
 import '../models/anime.dart';
 import '../models/download.dart';
+import '../models/session_stamp.dart';
 import '../providers/auth_provider.dart';
 import '../providers/download_provider.dart';
 
@@ -267,6 +268,18 @@ class EpisodeDownloader {
 
   List<DownloadRecord> get completedRecords =>
       List.unmodifiable(_completed.values);
+
+  /// 立即标记并清除不属于 current 会话的排队/活动任务；不删已完成文件（契约 4.10）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FD2 接管。
+  void cancelForeign(SessionStamp? current) {
+    throw UnimplementedError('FW_STAGE0: EpisodeDownloader.cancelForeign 尚未实现');
+  }
+
+  /// 返回内存任务或从索引还原的条目（契约 4.10）。
+  /// FW_STAGE0：契约骨架，尚未实现，由 FD2 接管。
+  DownloadEntry? entry(DownloadKey key) {
+    throw UnimplementedError('FW_STAGE0: EpisodeDownloader.entry 尚未实现');
+  }
 
   void dispose() {
     _disposed = true;

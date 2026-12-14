@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"log"
@@ -12,6 +13,10 @@ import (
 )
 
 const defaultDrainInterval = 350 * time.Millisecond
+
+// ErrBindingChanged 同步过程中用户的 Bangumi 绑定已变化（换绑/解绑），旧批次停止；
+// 入站返回 9999 并提示重新读取绑定（契约 4.4）。
+var ErrBindingChanged = errors.New("Bangumi 绑定已变更，请重新读取绑定状态")
 
 type BangumiSync struct {
 	bangumi  *BangumiService
@@ -55,6 +60,19 @@ func matchLocalEpisode(episodes []models.Episode, bgm BangumiEpisode) (models.Ep
 		}
 	}
 	return models.Episode{}, false
+}
+
+// Run 后台唯一消费协程：启动立即扫一轮，Wake/到期重试触发后续轮次，ctx 取消后退出（契约 4.4）。
+// FW_STAGE0：契约骨架，尚未实现，由 FG2 接管；当前不消费任何任务。
+func (s *BangumiSync) Run(ctx context.Context) {
+	_ = ctx
+	log.Printf("[BangumiSync] FW_STAGE0: Run 尚未实现")
+}
+
+// Wake 合并唤醒信号（容量 1，不阻塞）（契约 4.4）。
+// FW_STAGE0：契约骨架，尚未实现，由 FG2 接管；当前不触发任何同步。
+func (s *BangumiSync) Wake() {
+	log.Printf("[BangumiSync] FW_STAGE0: Wake 尚未实现")
 }
 
 func (s *BangumiSync) EnqueueWatched(userID, episodeID int64) {

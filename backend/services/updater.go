@@ -25,9 +25,11 @@ const (
 )
 
 type githubRelease struct {
-	TagName string        `json:"tag_name"`
-	Body    string        `json:"body"`
-	Assets  []githubAsset `json:"assets"`
+	TagName    string        `json:"tag_name"`
+	Body       string        `json:"body"`
+	Assets     []githubAsset `json:"assets"`
+	Draft      bool          `json:"draft"`
+	Prerelease bool          `json:"prerelease"`
 }
 
 type githubAsset struct {
@@ -52,6 +54,10 @@ var httpClient = &http.Client{Timeout: 10 * time.Second}
 // 并发触发会互相截断下载文件、覆盖 .old 回滚备份，最坏情况下把替换后已上线的
 // 二进制写坏。CheckUpdate 只读远端信息，不需要此锁。
 var performUpdateMu sync.Mutex
+
+// ErrReleaseChanged 用户确认的目标版本与执行时重新选择的版本不一致（或已无候选），
+// 未进入下载，需重新检查更新（契约 4.5）。
+var ErrReleaseChanged = errors.New("目标版本已变更，请重新检查更新")
 
 // errUpdateBackupExists 表示替换前检测到残留的 .old 回滚副本，拒绝覆盖以免丢失回滚。
 var errUpdateBackupExists = errors.New("update backup already exists")
@@ -206,6 +212,15 @@ func CheckUpdate(currentVersion string) (*UpdateCheckResult, error) {
 		}
 	}
 	return result, nil
+}
+
+// PerformUpdateFor 按用户确认的 expectedVersion 执行更新：在 TryLock 内重新选择本平台版本并比较，
+// 不一致返回 ErrReleaseChanged 且不下载；expectedVersion 为空仅用于旧客户端（契约 4.5）。
+// FW_STAGE0：契约骨架，尚未实现，由 FU1 接管。
+func PerformUpdateFor(currentVersion, expectedVersion string) error {
+	_ = currentVersion
+	_ = expectedVersion
+	return errors.New("FW_STAGE0: PerformUpdateFor 尚未实现")
 }
 
 func PerformUpdate(currentVersion string) error {
