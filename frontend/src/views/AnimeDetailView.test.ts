@@ -950,3 +950,120 @@ describe('R22C-P2_2 late save/delete of the old anime do not pollute the new ani
     wrapper.unmount()
   })
 })
+
+describe('R22D-P2_1 an old save does not close or reset an edit form reopened for the same anime', () => {
+  function animeOf(id: number) {
+    return {
+      id,
+      title: `Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 9500 + id,
+      cover: '',
+      summary: 'summary',
+      ep_count: 4,
+      file_path: `dir${id}`,
+      created_at: '',
+    }
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    routeHolder.route!.params.id = '1'
+    asMock(getAnime).mockImplementation(async (id: number) => animeOf(id))
+    asMock(listEpisodes).mockResolvedValue([ep3, ep4])
+    asMock(getAnimeProgress).mockResolvedValue([])
+    asMock(updateAnime).mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function editTitle(wrapper: ReturnType<typeof mount>) {
+    return (wrapper.find('#edit-title').element as HTMLInputElement).value
+  }
+
+  async function submitThenCancel(wrapper: ReturnType<typeof mount>) {
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('first edit')
+    await wrapper.find('form.edit-form').trigger('submit')
+    expect(updateAnime).toHaveBeenCalledWith(1, expect.objectContaining({ title: 'first edit' }))
+    await findButton(wrapper, '取消编辑')!.trigger('click')
+    expect(wrapper.find('form.edit-form').exists()).toBe(false)
+  }
+
+  it('R22D-P2_1 reviewer repro: save → cancel → reopen and type → old save succeeds: the new form stays open with its input', async () => {
+    const pendingSave = deferred<void>()
+    asMock(updateAnime).mockReturnValueOnce(pendingSave.promise)
+    const wrapper = mountDetail(true)
+    await submitThenCancel(wrapper)
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    expect(findButton(wrapper, '保存修改')).toBeDefined()
+    await wrapper.find('#edit-title').setValue('second edit')
+    const getAnimeCalls = asMock(getAnime).mock.calls.length
+
+    pendingSave.resolve()
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(editTitle(wrapper)).toBe('second edit')
+    expect(findButton(wrapper, '保存修改')).toBeDefined()
+    expect(wrapper.text()).not.toContain('加载中')
+    expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls)
+    wrapper.unmount()
+  })
+
+  it('R22D-P2_1 an old save that fails after reopen keeps the new form and its input', async () => {
+    const pendingSave = deferred<void>()
+    asMock(updateAnime).mockReturnValueOnce(pendingSave.promise)
+    const wrapper = mountDetail(true)
+    await submitThenCancel(wrapper)
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('second edit')
+    pendingSave.reject(new ApiError(9999, '第一次保存失败'))
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(editTitle(wrapper)).toBe('second edit')
+    expect(findButton(wrapper, '保存修改')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('R22D-P2_1 a second save in flight keeps its saving state when the old save finishes, then closes the form itself', async () => {
+    const pendingFirst = deferred<void>()
+    const pendingSecond = deferred<void>()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise).mockReturnValueOnce(pendingSecond.promise)
+    const wrapper = mountDetail(true)
+    await submitThenCancel(wrapper)
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('second edit')
+    await wrapper.find('form.edit-form').trigger('submit')
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'second edit' }))
+    expect(findButton(wrapper, '保存中')).toBeDefined()
+
+    pendingFirst.resolve()
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(true)
+    expect(findButton(wrapper, '保存中')).toBeDefined()
+
+    const getAnimeCalls = asMock(getAnime).mock.calls.length
+    pendingSecond.resolve()
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(false)
+    expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls + 1)
+    wrapper.unmount()
+  })
+
+  it('R22D-P2_1 guard: cancelled without reopening, the old save still refreshes the page and the form stays closed', async () => {
+    const pendingSave = deferred<void>()
+    asMock(updateAnime).mockReturnValueOnce(pendingSave.promise)
+    const wrapper = mountDetail(true)
+    await submitThenCancel(wrapper)
+    const getAnimeCalls = asMock(getAnime).mock.calls.length
+    pendingSave.resolve()
+    await flushPromises()
+    expect(wrapper.find('form.edit-form').exists()).toBe(false)
+    expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls + 1)
+    wrapper.unmount()
+  })
+})

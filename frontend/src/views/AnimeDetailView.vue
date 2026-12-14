@@ -59,6 +59,9 @@ let editAnimeId: number | null = null
 // 路由番剧切换序号：保存/删除发起时捕获番剧 ID 与该序号，响应回来时二者都未变才算仍属于当前页面；
 // 切走（含 A→B→A）后旧请求照常完成，但不得关闭新表单、刷新页面、提示错误或跳转。
 let routeSeq = 0
+// 编辑会话序号：打开、取消、重置编辑表单都会递增。保存只在发起时的编辑会话仍是当前会话时才关闭表单、
+// 复位保存中状态；同一番剧取消后重新打开的新表单不受旧保存请求影响。
+let editSession = 0
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
 // 提交前归一化为 0（后端 ep_count 为 int，无法绑定空字符串）。
 const editForm = reactive<{
@@ -77,7 +80,13 @@ function isOpOwned(seq: number, id: number) {
   return seq === routeSeq && id === animeId.value
 }
 
+function closeEdit() {
+  editSession += 1
+  showEdit.value = false
+}
+
 function resetEditForm() {
+  editSession += 1
   showEdit.value = false
   editAnimeId = null
   editForm.title = ''
@@ -134,6 +143,9 @@ async function load() {
 
 function openEdit() {
   if (!anime.value) return
+  editSession += 1
+  // 新的编辑会话从可提交状态开始；旧会话在途保存的 finally 不再复位 saving。
+  saving.value = false
   editAnimeId = anime.value.id
   editForm.title = anime.value.title
   editForm.title_cn = anime.value.title_cn
@@ -152,6 +164,7 @@ async function saveEdit() {
   }
   const id = animeId.value
   const seq = routeSeq
+  const session = editSession
   saving.value = true
   error.value = ''
   // ep_count 允许为 '' 或小数输入，提交前统一归一化为非负整数（后端字段为 int）。
@@ -162,13 +175,18 @@ async function saveEdit() {
       ep_count: epCount,
     })
     if (!isOpOwned(seq, id)) return
-    showEdit.value = false
-    await load()
+    if (session === editSession) {
+      showEdit.value = false
+      await load()
+    } else if (!showEdit.value) {
+      // 表单已取消且未重新打开：仍刷新页面数据；已重新打开新表单则不关闭、不刷新（刷新会隐藏表单）。
+      await load()
+    }
   } catch (e: unknown) {
     if (!isOpOwned(seq, id)) return
     error.value = e instanceof ApiError ? e.message : '保存失败'
   } finally {
-    if (isOpOwned(seq, id)) saving.value = false
+    if (isOpOwned(seq, id) && session === editSession) saving.value = false
   }
 }
 
@@ -578,7 +596,7 @@ onBeforeUnmount(() => window.removeEventListener('storage', handleStorage))
             <p class="section-kicker">Metadata</p>
             <h2 id="edit-form-title">编辑番剧</h2>
           </div>
-          <button type="button" class="edit-dismiss" @click="showEdit = false">取消编辑</button>
+          <button type="button" class="edit-dismiss" @click="closeEdit">取消编辑</button>
         </div>
         <div class="edit-grid">
           <div class="form-field"><label for="edit-title">原名</label><input id="edit-title" v-model="editForm.title" type="text" required /></div>
@@ -589,7 +607,7 @@ onBeforeUnmount(() => window.removeEventListener('storage', handleStorage))
         </div>
         <div class="form-actions">
           <button type="submit" class="primary-btn" :disabled="saving">{{ saving ? '保存中...' : '保存修改' }}</button>
-          <button type="button" class="action-btn" @click="showEdit = false">取消</button>
+          <button type="button" class="action-btn" @click="closeEdit">取消</button>
         </div>
       </form>
 
