@@ -7,6 +7,7 @@ import 'providers/player_provider.dart';
 import 'screens/anime_add_screen.dart';
 import 'screens/anime_detail_screen.dart';
 import 'screens/anime_list_screen.dart';
+import 'screens/downloads_screen.dart';
 import 'screens/player_screen.dart';
 import 'screens/server_login_screen.dart';
 import 'theme/app_theme.dart';
@@ -44,6 +45,12 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) => const _HomeRouteScreen(),
       ),
       GoRoute(
+        path: '/downloads',
+        name: 'downloads',
+        // 沿用登录守卫，非管理员可用；离线降级登录也可进入。
+        builder: (context, state) => const DownloadsScreen(),
+      ),
+      GoRoute(
         path: '/animes/new',
         name: 'animeAdd',
         builder: (context, state) => const AnimeAddScreen(),
@@ -78,6 +85,8 @@ final routerProvider = Provider<GoRouter>((ref) {
             episodeId: episodeId,
             animeTitle: launch?.animeTitle,
             episodeNumber: launch?.episodeNumber,
+            // 下载页进入固定为 true：只播本地文件（契约 4.11）。
+            localOnly: launch?.localOnly ?? false,
           );
         },
       ),
