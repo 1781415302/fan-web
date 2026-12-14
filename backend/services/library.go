@@ -671,15 +671,18 @@ func (s *LibraryService) scanV2() (*LibraryScanResult, error) {
 	}
 	result.TotalFiles = len(allFiles)
 
+	// 一次批量读取归属索引代替逐文件问库；索引仅作快照预过滤，
+	// 后续跨番冲突仍由认领事务按数据库实时状态裁决。读取失败则整趟作业报错。
+	index, err := database.LoadAssociations()
+	if err != nil {
+		log.Printf("[Library] 读取已关联文件索引失败: %v", err)
+		return nil, fmt.Errorf("读取已关联文件索引失败: %w", err)
+	}
 	associated := make(map[string]bool, len(allFiles))
 	for _, file := range allFiles {
-		ok, err := database.IsFileAssociated(file.fileName, file.relDir)
-		if err != nil {
-			log.Printf("[Library] 查询文件关联状态失败 %q: %v", file.fileName, err)
-			addUnidentified(result, file.fileName, file.relDir, "查询文件状态失败")
-			continue
+		if _, ok := index[database.NewFileKey(NormalizeRelDir(file.relDir), file.fileName)]; ok {
+			associated[libraryFileKey(file.relDir, file.fileName)] = true
 		}
-		associated[libraryFileKey(file.relDir, file.fileName)] = ok
 	}
 
 	inputs := make([]matching.FileInput, 0, len(allFiles))
