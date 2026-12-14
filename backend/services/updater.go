@@ -2,6 +2,7 @@ package services
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +11,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21,8 +25,31 @@ import (
 const (
 	githubOwner = "1781415302"
 	githubRepo  = "fan-web"
-	githubAPI   = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/releases/latest"
+	// githubAPI 是 Releases 列表端点；分页参数由 fwuReleasesPageURL 拼接（§5.9：每页 100，最多 3 页）。
+	githubAPI = "https://api.github.com/repos/" + githubOwner + "/" + githubRepo + "/releases"
 )
+
+const (
+	// fwuReleasesPerPage 每页条数；短页即停止翻页。
+	fwuReleasesPerPage = 100
+	// fwuReleasesMaxPages 最多读取的页数，即只比较最近 300 条发布。
+	fwuReleasesMaxPages = 3
+	// fwuMaxReleasesPageBytes 单页响应读取上限，防止异常响应无界占用内存。
+	fwuMaxReleasesPageBytes = 16 << 20 // 16 MiB
+)
+
+// fwuListBudget 是读取整个 Releases 列表（全部分页）的总预算，适配 Web 端 10s 请求超时。
+// 测试可临时缩短以覆盖取消/超时分支。
+var fwuListBudget = 8 * time.Second
+
+// fwuDownloadTransport 供测试拦截二进制与校验和下载；nil 时使用默认传输。
+var fwuDownloadTransport http.RoundTripper
+
+// fwuStandardTagPattern 标准发布标签 vX.Y.Z：每段为 0 或非 0 开头的十进制数。
+var fwuStandardTagPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+// errReleaseWindowExhausted 最近 300 条发布内没有本平台候选且列表仍有下一页，无法断定是否已是最新。
+var errReleaseWindowExhausted = errors.New("最近 300 条发布中未找到当前平台的正式版本，检查范围不足，请到 GitHub Releases 手动确认")
 
 type githubRelease struct {
 	TagName    string        `json:"tag_name"`
@@ -105,46 +132,234 @@ func IsNewerVersion(current, latest string) bool {
 	return false
 }
 
-func fetchLatestRelease() (*githubRelease, error) {
-	req, err := http.NewRequest(http.MethodGet, githubAPI, nil)
+// fwuParseStandardTag 解析标准 vX.Y.Z 标签，每段 ≤ 2147483647；非标准返回 ok=false。
+func fwuParseStandardTag(tag string) ([3]int64, bool) {
+	var parts [3]int64
+	m := fwuStandardTagPattern.FindStringSubmatch(tag)
+	if m == nil {
+		return parts, false
+	}
+	for i := 0; i < 3; i++ {
+		n, err := strconv.ParseInt(m[i+1], 10, 32)
+		if err != nil {
+			return parts, false
+		}
+		parts[i] = n
+	}
+	return parts, true
+}
+
+// fwuCompareTags 按三段数值比较两个已校验的标准标签，返回 -1/0/1。
+func fwuCompareTags(a, b [3]int64) int {
+	for i := 0; i < 3; i++ {
+		if a[i] > b[i] {
+			return 1
+		}
+		if a[i] < b[i] {
+			return -1
+		}
+	}
+	return 0
+}
+
+func fwuReleasesPageURL(page int) string {
+	return fmt.Sprintf("%s?per_page=%d&page=%d", githubAPI, fwuReleasesPerPage, page)
+}
+
+// fwuLinkHasNext 判断 GitHub 分页 Link 头是否仍含 rel="next"。
+func fwuLinkHasNext(link string) bool {
+	for _, part := range strings.Split(link, ",") {
+		segs := strings.Split(part, ";")
+		for _, seg := range segs[1:] {
+			if strings.ReplaceAll(strings.TrimSpace(seg), " ", "") == `rel="next"` {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fwuFetchReleasesPage 读取一页 Releases 列表；非 2xx、非数组或结构错误均返回错误。
+func fwuFetchReleasesPage(ctx context.Context, page int) ([]githubRelease, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fwuReleasesPageURL(page), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "fan-web-updater")
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接更新服务器: %w", err)
+		return nil, false, fmt.Errorf("无法连接更新服务器: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("更新服务器返回异常: %d", resp.StatusCode)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, false, fmt.Errorf("更新服务器返回异常: %d", resp.StatusCode)
 	}
-	var release githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return nil, fmt.Errorf("解析更新信息失败: %w", err)
+	var raw []json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(resp.Body, fwuMaxReleasesPageBytes)).Decode(&raw); err != nil {
+		return nil, false, fmt.Errorf("解析更新信息失败: %w", err)
 	}
-	if release.TagName == "" {
-		return nil, fmt.Errorf("更新信息异常: 缺少版本号")
+	if raw == nil {
+		// 顶层 null 不是数组。
+		return nil, false, fmt.Errorf("解析更新信息失败: 发布列表不是数组")
 	}
-	return &release, nil
+	releases := make([]githubRelease, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(string(item))
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil, false, fmt.Errorf("解析更新信息失败: 发布条目结构异常")
+		}
+		var release githubRelease
+		if err := json.Unmarshal(item, &release); err != nil {
+			return nil, false, fmt.Errorf("解析更新信息失败: %w", err)
+		}
+		if release.TagName == "" {
+			return nil, false, fmt.Errorf("更新信息异常: 缺少版本号")
+		}
+		releases = append(releases, release)
+	}
+	return releases, fwuLinkHasNext(resp.Header.Get("Link")), nil
 }
 
-func findServerAsset(assets []githubAsset) *githubAsset {
-	goos := runtime.GOOS
-	goarch := runtime.GOARCH
-	candidates := []string{
-		fmt.Sprintf("fan-web-server-%s-%s", goos, goarch),
-		fmt.Sprintf("fan-web-server-%s-%s.exe", goos, goarch),
-	}
-	for _, name := range candidates {
-		for i := range assets {
-			if assets[i].Name == name {
-				return &assets[i]
-			}
+// fwuFetchReleaseList 在总预算内按页读取最近至多 300 条发布。短页停止；
+// truncated 表示第三页已满且 Link 仍有下一页。任一页失败即整体失败，绝不使用部分结果。
+func fwuFetchReleaseList() (releases []githubRelease, truncated bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), fwuListBudget)
+	defer cancel()
+	all := make([]githubRelease, 0, fwuReleasesPerPage)
+	for page := 1; page <= fwuReleasesMaxPages; page++ {
+		items, hasNext, err := fwuFetchReleasesPage(ctx, page)
+		if err != nil {
+			return nil, false, err
+		}
+		all = append(all, items...)
+		if len(items) < fwuReleasesPerPage {
+			return all, false, nil
+		}
+		if page == fwuReleasesMaxPages {
+			return all, hasNext, nil
 		}
 	}
-	return nil
+	return all, false, nil
+}
+
+// fwuServerAssetName 按 goos/goarch 生成本端服务器产物的精确文件名：Windows 仅 .exe，其余无后缀。
+// 选择器与实际下载共用此函数。
+func fwuServerAssetName(goos, goarch string) string {
+	name := fmt.Sprintf("fan-web-server-%s-%s", goos, goarch)
+	if goos == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
+// findServerAsset 按精确名称查找本端产物：无匹配返回 nil,nil；
+// 同名附件重复、下载地址为空或非 HTTPS 返回错误。
+func findServerAsset(assets []githubAsset, goos, goarch string) (*githubAsset, error) {
+	name := fwuServerAssetName(goos, goarch)
+	var found *githubAsset
+	for i := range assets {
+		if assets[i].Name != name {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("发布中存在重复的更新包 %s，已取消", name)
+		}
+		found = &assets[i]
+	}
+	if found == nil {
+		return nil, nil
+	}
+	u, err := url.Parse(found.BrowserDownloadURL)
+	if found.BrowserDownloadURL == "" || err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("更新包 %s 的下载地址无效（必须为 HTTPS），已取消", name)
+	}
+	return found, nil
+}
+
+// fwuCountSHA256Assets 统计精确匹配 SHA256SUMS.txt / SHA256SUMS（大小写不敏感）的附件数。
+func fwuCountSHA256Assets(assets []githubAsset) int {
+	count := 0
+	for i := range assets {
+		if findSHA256Asset(assets[i:i+1]) != nil {
+			count++
+		}
+	}
+	return count
+}
+
+// selectServerRelease 从 Releases 列表中选出 goos/goarch 的目标版本（契约 4.5）：
+// 排除 draft/prerelease、非标准标签与缺本端产物的发布，按三段数值取最高；无匹配返回 nil,nil。
+// 同 tag 重复且内容相同去重，不同则要求重查；目标附件重复、地址非法或校验和重复报错。
+func selectServerRelease(releases []githubRelease, goos, goarch string) (*githubRelease, error) {
+	type candidate struct {
+		release githubRelease
+		version [3]int64
+	}
+	byTag := make(map[string]int)
+	candidates := make([]candidate, 0, len(releases))
+	name := fwuServerAssetName(goos, goarch)
+	for _, r := range releases {
+		if r.Draft || r.Prerelease {
+			continue
+		}
+		version, ok := fwuParseStandardTag(r.TagName)
+		if !ok {
+			continue
+		}
+		if idx, seen := byTag[r.TagName]; seen {
+			if !reflect.DeepEqual(candidates[idx].release, r) {
+				return nil, fmt.Errorf("发布 %s 在列表中出现多次且内容不一致，请重新检查更新", r.TagName)
+			}
+			continue
+		}
+		byTag[r.TagName] = len(candidates)
+		candidates = append(candidates, candidate{release: r, version: version})
+	}
+	var best *candidate
+	for i := range candidates {
+		hasAsset := false
+		for _, asset := range candidates[i].release.Assets {
+			if asset.Name == name {
+				hasAsset = true
+				break
+			}
+		}
+		if !hasAsset {
+			continue
+		}
+		if best == nil || fwuCompareTags(candidates[i].version, best.version) > 0 {
+			best = &candidates[i]
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	if _, err := findServerAsset(best.release.Assets, goos, goarch); err != nil {
+		return nil, err
+	}
+	if fwuCountSHA256Assets(best.release.Assets) > 1 {
+		return nil, fmt.Errorf("发布 %s 中存在重复的校验和文件，已取消", best.release.TagName)
+	}
+	selected := best.release
+	return &selected, nil
+}
+
+// fwuPickServerRelease 读取 Releases 列表并为 goos/goarch 选择目标版本；Check 与 Perform 共用。
+// 窗口内无候选且列表仍有下一页时报检查范围不足，禁止误报已最新。
+func fwuPickServerRelease(goos, goarch string) (*githubRelease, error) {
+	releases, truncated, err := fwuFetchReleaseList()
+	if err != nil {
+		return nil, err
+	}
+	selected, err := selectServerRelease(releases, goos, goarch)
+	if err != nil {
+		return nil, err
+	}
+	if selected == nil && truncated {
+		return nil, errReleaseWindowExhausted
+	}
+	return selected, nil
 }
 
 func findSHA256Asset(assets []githubAsset) *githubAsset {
@@ -189,41 +404,41 @@ func rejectStaleUpdateBackup() error {
 }
 
 func CheckUpdate(currentVersion string) (*UpdateCheckResult, error) {
-	release, err := fetchLatestRelease()
+	release, err := fwuPickServerRelease(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return nil, err
 	}
 	result := &UpdateCheckResult{
 		CurrentVersion: currentVersion,
-		LatestVersion:  release.TagName,
-		ReleaseNotes:   release.Body,
+		LatestVersion:  "",
+		ReleaseNotes:   "",
 		HasUpdate:      false,
 		StaleOld:       HasStaleUpdateBackup(),
 	}
-	// 服务器端与移动端共用同一个 Release 版本号。
-	// 仅当本次发布包含当前平台对应的服务器二进制时才算作“有更新”，
-	// 这样纯移动端发布不会触发服务器更新提示。
+	// 服务器端与移动端共用同一个 Release 版本号，但只在列表中挑选附带当前平台
+	// 服务器二进制的正式发布；没有本端发布时 latest_version 为空串、has_update=false，
+	// 这样纯移动端发布不会触发服务器更新提示，也不会被渲染为“已是最新”。
+	if release == nil {
+		return result, nil
+	}
+	result.LatestVersion = release.TagName
+	result.ReleaseNotes = release.Body
 	if IsNewerVersion(currentVersion, release.TagName) {
-		asset := findServerAsset(release.Assets)
-		if asset != nil {
-			result.HasUpdate = true
-			result.DownloadURL = asset.BrowserDownloadURL
-			result.DownloadSize = asset.Size
+		asset, err := findServerAsset(release.Assets, runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			return nil, err
 		}
+		result.HasUpdate = true
+		result.DownloadURL = asset.BrowserDownloadURL
+		result.DownloadSize = asset.Size
 	}
 	return result, nil
 }
 
 // PerformUpdateFor 按用户确认的 expectedVersion 执行更新：在 TryLock 内重新选择本平台版本并比较，
-// 不一致返回 ErrReleaseChanged 且不下载；expectedVersion 为空仅用于旧客户端（契约 4.5）。
-// FW_STAGE0：契约骨架，尚未实现，由 FU1 接管。
+// 不一致（或已无候选）返回 ErrReleaseChanged 且不下载；expectedVersion 为空仅用于旧客户端，
+// 此时按当前列表重新选择（契约 4.5）。
 func PerformUpdateFor(currentVersion, expectedVersion string) error {
-	_ = currentVersion
-	_ = expectedVersion
-	return errors.New("FW_STAGE0: PerformUpdateFor 尚未实现")
-}
-
-func PerformUpdate(currentVersion string) error {
 	// 用 TryLock 而非 Lock：已在更新时第二个请求直接失败返回，
 	// 而不是阻塞到进程被重启（阻塞中的 HTTP 请求会随进程退出而连接断开）。
 	if !performUpdateMu.TryLock() {
@@ -231,14 +446,23 @@ func PerformUpdate(currentVersion string) error {
 	}
 	defer performUpdateMu.Unlock()
 
-	release, err := fetchLatestRelease()
+	release, err := fwuPickServerRelease(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return err
+	}
+	if expectedVersion != "" && (release == nil || release.TagName != expectedVersion) {
+		return ErrReleaseChanged
+	}
+	if release == nil {
+		return fmt.Errorf("未找到适用于当前平台(%s/%s)的更新包", runtime.GOOS, runtime.GOARCH)
 	}
 	if !IsNewerVersion(currentVersion, release.TagName) {
 		return fmt.Errorf("已是最新版本")
 	}
-	asset := findServerAsset(release.Assets)
+	asset, err := findServerAsset(release.Assets, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return err
+	}
 	if asset == nil {
 		return fmt.Errorf("未找到适用于当前平台(%s/%s)的更新包", runtime.GOOS, runtime.GOARCH)
 	}
@@ -324,6 +548,11 @@ func PerformUpdate(currentVersion string) error {
 	}()
 
 	return nil
+}
+
+// PerformUpdate 是旧客户端（空请求体）的入口：不携带确认版本，按当前列表重新选择后执行。
+func PerformUpdate(currentVersion string) error {
+	return PerformUpdateFor(currentVersion, "")
 }
 
 // replaceExecutable 用 tmpPath（已下载校验的新二进制）替换 execPath：先把当前二进制
@@ -427,7 +656,7 @@ func downloadFile(url, dest string) error {
 		return err
 	}
 	req.Header.Set("User-Agent", "fan-web-updater")
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: 120 * time.Second, Transport: fwuDownloadTransport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -458,7 +687,7 @@ func verifySHA256(filePath, assetName, shaURL string) error {
 		return fmt.Errorf("创建校验请求失败: %w", err)
 	}
 	req.Header.Set("User-Agent", "fan-web-updater")
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: fwuDownloadTransport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("下载校验文件失败: %w", err)
