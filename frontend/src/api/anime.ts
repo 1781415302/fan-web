@@ -72,18 +72,21 @@ export type MissingItem = {
 
 export type MissingPreview = { anime_id: number; revision: string; items: MissingItem[] }
 
-// FW_STAGE0：契约骨架，尚未实现，由 FE1 接管。
-export async function previewMissing(_id: number): Promise<MissingPreview> {
-  throw new Error('FW_STAGE0: previewMissing 尚未实现')
+export async function previewMissing(id: number): Promise<MissingPreview> {
+  const response = await api.get<ApiResponse<MissingPreview>>(`/admin/animes/${id}/missing`)
+  return unwrap(response)
 }
 
-// FW_STAGE0：契约骨架，尚未实现，由 FE1 接管。
 export async function deleteMissing(
-  _id: number,
-  _revision: string,
-  _episodeIds: number[],
+  id: number,
+  revision: string,
+  episodeIds: number[],
 ): Promise<{ deleted: number }> {
-  throw new Error('FW_STAGE0: deleteMissing 尚未实现')
+  const response = await api.post<ApiResponse<{ deleted: number }>>(`/admin/animes/${id}/missing/cleanup`, {
+    revision,
+    episode_ids: episodeIds,
+  })
+  return unwrap(response)
 }
 
 export async function listEpisodes(animeId: number): Promise<Episode[]> {
