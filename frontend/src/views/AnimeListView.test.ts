@@ -3,8 +3,10 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '../api'
+import InboxFileCard from '../components/InboxFileCard.vue'
 import { useAuthStore } from '../stores/auth'
 import type { ScanJob, UnidentifiedFile } from '../types/library'
+import { buildInboxIndex, siblingCount, siblingNames } from '../composables/inboxIndex'
 import AnimeListView from './AnimeListView.vue'
 
 vi.mock('vue-router', () => ({
@@ -686,6 +688,410 @@ describe('AnimeListView inbox pagination', () => {
     expect(listUnidentified).toHaveBeenCalledTimes(50)
     expect(asMock(listUnidentified).mock.calls[49]).toEqual([50, 100])
     expect(wrapper.findAll('.inbox-card')).toHaveLength(50)
+    wrapper.unmount()
+  })
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function inboxPage(items: UnidentifiedFile[], total: number, page = 1) {
+  return { items, total, page, page_size: 100 }
+}
+
+describe('FWI inboxIndex 候选索引', () => {
+  it('契约例子：同目录 A 候选 [1]、B 候选 [1,2]，对 A 手选 2 → [A,B]，计数 2', () => {
+    const a = unidentifiedFile({ file_name: 'A', reason: 'r', file_path: 'D', candidates: [{ id: 1, name: '1', name_cn: '', score: 1 }] })
+    const b = unidentifiedFile({
+      file_name: 'B',
+      reason: 'r',
+      file_path: 'D',
+      candidates: [
+        { id: 1, name: '1', name_cn: '', score: 1 },
+        { id: 2, name: '2', name_cn: '', score: 1 },
+      ],
+    })
+    const index = buildInboxIndex([a, b])
+    expect(siblingNames(index, a, 2)).toEqual(['A', 'B'])
+    expect(siblingCount(index, a, 2)).toBe(2)
+    expect(siblingNames(index, a, 1)).toEqual(['A', 'B'])
+    expect(siblingCount(index, a, 1)).toBe(2)
+    expect(siblingNames(index, b, 2)).toEqual(['B'])
+    expect(siblingCount(index, b, 2)).toBe(1)
+  })
+
+  it('目录键按 / 统一分隔符，空目录（根目录）是独立有效键', () => {
+    const cand = [{ id: 7, name: 'R', name_cn: '', score: 1 }]
+    const files = [
+      unidentifiedFile({ file_name: 'w.mkv', reason: 'r', file_path: 'Show\\S1', candidates: cand }),
+      unidentifiedFile({ file_name: 'u.mkv', reason: 'r', file_path: 'Show/S1', candidates: cand }),
+      unidentifiedFile({ file_name: 'root1.mkv', reason: 'r', file_path: '', candidates: cand }),
+      unidentifiedFile({ file_name: 'root2.mkv', reason: 'r', file_path: '', candidates: cand }),
+      unidentifiedFile({ file_name: 'sub.mkv', reason: 'r', file_path: 'Sub', candidates: cand }),
+    ]
+    const index = buildInboxIndex(files)
+    expect(siblingNames(index, files[1], 7)).toEqual(['w.mkv', 'u.mkv'])
+    expect(siblingNames(index, files[2], 7)).toEqual(['root1.mkv', 'root2.mkv'])
+    expect(siblingCount(index, files[3], 7)).toBe(2)
+    expect(siblingNames(index, files[4], 7)).toEqual(['sub.mkv'])
+  })
+
+  it('精确文件名去重、按首次出现顺序，无候选文件手选时只含自身', () => {
+    const cand = [{ id: 5, name: 'X', name_cn: '', score: 1 }]
+    const files = [
+      unidentifiedFile({ file_name: 'b.mkv', reason: 'r', file_path: 'D', candidates: cand }),
+      unidentifiedFile({ file_name: 'a.mkv', reason: 'r', file_path: 'D', candidates: [...cand, ...cand] }),
+      unidentifiedFile({ file_name: 'b.mkv', reason: 'other', file_path: 'D', candidates: cand }),
+      unidentifiedFile({ file_name: 'B.mkv', reason: 'r', file_path: 'D', candidates: cand }),
+      unidentifiedFile({ file_name: 'none.mkv', reason: 'r', file_path: 'D', candidates: [] }),
+    ]
+    const index = buildInboxIndex(files)
+    expect(siblingNames(index, files[0], 5)).toEqual(['b.mkv', 'a.mkv', 'B.mkv'])
+    expect(siblingCount(index, files[0], 5)).toBe(3)
+    expect(siblingNames(index, files[4], 5)).toEqual(['none.mkv', 'b.mkv', 'a.mkv', 'B.mkv'])
+    expect(siblingCount(index, files[4], 5)).toBe(4)
+    expect(siblingNames(index, files[4], 404)).toEqual(['none.mkv'])
+    expect(siblingCount(index, files[4], 404)).toBe(1)
+    expect(siblingNames(buildInboxIndex([]), files[0], 5)).toEqual(['b.mkv'])
+  })
+})
+
+describe('FWI 收件箱分页快照与并发确认', () => {
+  beforeEach(async () => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    const { listAnimes } = await mockedAnimeApi()
+    asMock(listAnimes).mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 })
+    const { confirmInbox } = await mockedLibraryApi()
+    asMock(confirmInbox).mockResolvedValue(confirmSuccess)
+  })
+
+  it('跨页：第二页文件的批量集合包含第一页同目录文件', async () => {
+    const { confirmInbox } = await mockedLibraryApi()
+    await mockUnidentifiedPages([pagedFiles('ep', 100, 1), pagedFiles('ep', 5, 101)], 105)
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    expect(wrapper.find('.inbox-incomplete').exists()).toBe(false)
+    const batchBtn = rowFor(cardFor(wrapper, 'ep103.mkv'), '候选番剧').find('.candidate-btn')
+    expect(batchBtn.text()).toBe('归入此番剧（同目录 105 个文件）')
+    await batchBtn.trigger('click')
+    await flushPromises()
+    const req = lastConfirmRequest(confirmInbox)
+    expect(req.file_names).toHaveLength(105)
+    expect(req.file_names[0]).toBe('ep001.mkv')
+    expect(req.file_names[104]).toBe('ep105.mkv')
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('根目录：空 file_path 的文件按同目录批量提交，不混入子目录', async () => {
+    const { confirmInbox } = await mockedLibraryApi()
+    const cand = [{ id: 7, name: 'Root Show', name_cn: '根目录番', score: 0.88 }]
+    await mockUnidentifiedPage([
+      unidentifiedFile({ file_name: 'root1.mkv', reason: 'ambiguous', file_path: '', candidates: cand }),
+      unidentifiedFile({ file_name: 'root2.mkv', reason: 'ambiguous', file_path: '', candidates: cand }),
+      unidentifiedFile({ file_name: 'sub.mkv', reason: 'ambiguous', file_path: 'Sub', candidates: cand }),
+    ])
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    const batchBtn = rowFor(cardFor(wrapper, 'root2.mkv'), '根目录番').find('.candidate-btn')
+    expect(batchBtn.text()).toBe('归入此番剧（同目录 2 个文件）')
+    await batchBtn.trigger('click')
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledWith({ bangumi_id: 7, file_path: '', file_names: ['root1.mkv', 'root2.mkv'] })
+    expect(wrapper.text()).not.toContain('root1.mkv')
+    expect(wrapper.text()).toContain('sub.mkv')
+    expect(wrapper.text()).toContain('无法识别文件（1）')
+    wrapper.unmount()
+  })
+
+  it('多候选：每个候选按各自的同目录集合计数与提交', async () => {
+    const { confirmInbox } = await mockedLibraryApi()
+    const c101 = { id: 101, name: 'Show', name_cn: '甲番', score: 0.9 }
+    const c102 = { id: 102, name: 'Other', name_cn: '乙番', score: 0.5 }
+    await mockUnidentifiedPage([
+      unidentifiedFile({ file_name: 'a.mkv', reason: 'ambiguous', file_path: 'M', candidates: [c101, c102] }),
+      unidentifiedFile({ file_name: 'b.mkv', reason: 'ambiguous', file_path: 'M', candidates: [c101] }),
+      unidentifiedFile({ file_name: 'c.mkv', reason: 'ambiguous', file_path: 'M', candidates: [c102] }),
+      unidentifiedFile({ file_name: 'd.mkv', reason: 'ambiguous', file_path: 'M', candidates: [c101] }),
+    ])
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    const card = cardFor(wrapper, 'a.mkv')
+    expect(rowFor(card, '甲番').find('.candidate-btn').text()).toBe('归入此番剧（同目录 3 个文件）')
+    expect(rowFor(card, '乙番').find('.candidate-btn').text()).toBe('归入此番剧（同目录 2 个文件）')
+    await rowFor(card, '乙番').find('.candidate-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledWith({ bangumi_id: 102, file_path: 'M', file_names: ['a.mkv', 'c.mkv'] })
+    expect(wrapper.text()).toContain('b.mkv')
+    expect(wrapper.text()).toContain('d.mkv')
+    // 删除后索引随列表重建：b 的甲番集合只剩 b、d。
+    expect(rowFor(cardFor(wrapper, 'b.mkv'), '甲番').find('.candidate-btn').text()).toBe('归入此番剧（同目录 2 个文件）')
+    wrapper.unmount()
+  })
+
+  it('无候选手选：手动搜索的 ID 不在本文件候选中时把自身放首位一次', async () => {
+    const { confirmInbox } = await mockedLibraryApi()
+    const { searchBangumi } = await mockedBangumiApi()
+    asMock(searchBangumi).mockResolvedValue([{ id: 2, name: 'Two', name_cn: '二号', summary: '', eps_count: 0, cover: '' }])
+    await mockUnidentifiedPage([
+      unidentifiedFile({ file_name: 'A.mkv', reason: 'r', file_path: 'D', candidates: [{ id: 1, name: 'One', name_cn: '一号', score: 1 }] }),
+      unidentifiedFile({
+        file_name: 'B.mkv',
+        reason: 'r',
+        file_path: 'D',
+        candidates: [
+          { id: 1, name: 'One', name_cn: '一号', score: 1 },
+          { id: 2, name: 'Two', name_cn: '二号', score: 1 },
+        ],
+      }),
+    ])
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    const card = cardFor(wrapper, 'A.mkv')
+    await card.find('.search-toggle-btn').trigger('click')
+    await card.find('.manual-search-input').setValue('Two')
+    await card.find('.manual-search-form').trigger('submit')
+    await flushPromises()
+    const pick = cardFor(wrapper, 'A.mkv').find('.manual-pick-btn')
+    expect(pick.text()).toBe('归入此番剧（同目录 2 个文件）')
+    await pick.trigger('click')
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledWith({ bangumi_id: 2, file_path: 'D', file_names: ['A.mkv', 'B.mkv'] })
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('空页提前结束：保留已拉取卡片并提示范围不全，批量被拒、仅此文件可提交', async () => {
+    const { confirmInbox, listUnidentified } = await mockedLibraryApi()
+    await mockUnidentifiedPages([pagedFiles('ep', 100, 1)], 180)
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    expect(listUnidentified).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(100)
+    expect(wrapper.find('.inbox-incomplete').text()).toContain('仅此文件')
+    await rowFor(cardFor(wrapper, 'ep001.mkv'), '候选番剧').find('.candidate-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).not.toHaveBeenCalled()
+    expect(cardFor(wrapper, 'ep001.mkv').find('.inbox-card-error').text()).toContain('「仅此文件」')
+
+    await rowFor(cardFor(wrapper, 'ep001.mkv'), '候选番剧').find('.candidate-single-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledTimes(1)
+    expect(confirmInbox).toHaveBeenCalledWith({ bangumi_id: 101, file_path: 'BigDir', file_names: ['ep001.mkv'] })
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(99)
+    expect(wrapper.text()).not.toContain('ep001.mkv')
+    wrapper.unmount()
+  })
+
+  it('重复键：去重保留卡片并标记范围不全，禁止批量提交', async () => {
+    const { confirmInbox, listUnidentified } = await mockedLibraryApi()
+    const [a, b, c] = threeSiblingFiles()
+    asMock(listUnidentified)
+      .mockResolvedValueOnce(inboxPage([a, b], 3, 1))
+      .mockResolvedValueOnce(inboxPage([{ ...b }, c], 3, 2))
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    expect(listUnidentified).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(3)
+    expect(wrapper.find('.inbox-incomplete').exists()).toBe(true)
+    await rowFor(cardFor(wrapper, 'ep02.mkv'), '候选番剧').find('.candidate-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).not.toHaveBeenCalled()
+    expect(cardFor(wrapper, 'ep02.mkv').find('.inbox-card-error').text()).toContain('「仅此文件」')
+    expect(cardFor(wrapper, 'ep01.mkv').find('.inbox-card-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('total 中途变化：保留已拉取的去重卡片、停止拉取并提示范围不全', async () => {
+    const { confirmInbox, listUnidentified } = await mockedLibraryApi()
+    const [a, b, c] = threeSiblingFiles()
+    asMock(listUnidentified)
+      .mockResolvedValueOnce(inboxPage([a, b], 5, 1))
+      .mockResolvedValueOnce(inboxPage([c], 4, 2))
+      .mockResolvedValue(inboxPage([], 4, 3))
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    expect(listUnidentified).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(3)
+    expect(wrapper.find('.inbox-incomplete').exists()).toBe(true)
+    await rowFor(cardFor(wrapper, 'ep03.mkv'), '候选番剧').find('.candidate-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('达到 50 页上限仍不完整：提示范围不全并拒绝批量', async () => {
+    const { confirmInbox, listUnidentified } = await mockedLibraryApi()
+    asMock(listUnidentified).mockImplementation(async (page: number, pageSize: number) => ({
+      items: pagedFiles('p', 1, page),
+      total: 100_000,
+      page,
+      page_size: pageSize,
+    }))
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    expect(listUnidentified).toHaveBeenCalledTimes(50)
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(50)
+    expect(wrapper.find('.inbox-incomplete').exists()).toBe(true)
+    await rowFor(cardFor(wrapper, 'p001.mkv'), '候选番剧').find('.candidate-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('解析失败：分页响应格式异常时清空整批卡片并报错', async () => {
+    const { listUnidentified } = await mockedLibraryApi()
+    asMock(listUnidentified)
+      .mockResolvedValueOnce(inboxPage(pagedFiles('ep', 100, 1), 150, 1))
+      .mockResolvedValueOnce({ items: null, total: 150, page: 2, page_size: 100 })
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(0)
+    expect(wrapper.find('.inbox-incomplete').exists()).toBe(false)
+    expect(wrapper.find('p.error-msg').text()).toContain('未识别文件响应格式错误')
+    wrapper.unmount()
+  })
+
+  it('加载序号作废旧响应：先发起的读取迟到时不覆盖新结果', async () => {
+    const { listUnidentified, startLibraryScan, getLibraryScan } = await mockedLibraryApi()
+    const first = deferred<ReturnType<typeof inboxPage>>()
+    const fresh = unidentifiedFile({ file_name: 'fresh.mkv', reason: 'ambiguous', file_path: 'N', candidates: sharedCandidates })
+    const stale = unidentifiedFile({ file_name: 'stale.mkv', reason: 'ambiguous', file_path: 'N', candidates: sharedCandidates })
+    asMock(listUnidentified).mockReturnValueOnce(first.promise).mockResolvedValue(inboxPage([fresh], 1))
+    asMock(startLibraryScan).mockResolvedValue({ state: 'running' })
+    asMock(getLibraryScan).mockResolvedValue(doneJob([fresh]))
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    const scanBtn = wrapper.findAll('button').find((btn) => btn.text().includes('库扫描'))
+    await scanBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('fresh.mkv')
+
+    first.resolve(inboxPage([stale], 1))
+    await flushPromises()
+    expect(wrapper.text()).toContain('fresh.mkv')
+    expect(wrapper.text()).not.toContain('stale.mkv')
+    wrapper.unmount()
+  })
+
+  it('提交成功令在途读失效：确认前发起的读取不得把已确认文件写回', async () => {
+    const { listUnidentified, startLibraryScan, getLibraryScan, confirmInbox } = await mockedLibraryApi()
+    const files = threeSiblingFiles()
+    const inFlight = deferred<ReturnType<typeof inboxPage>>()
+    asMock(listUnidentified).mockResolvedValueOnce(inboxPage(files, 3)).mockReturnValueOnce(inFlight.promise)
+    asMock(startLibraryScan).mockResolvedValue({ state: 'running' })
+    asMock(getLibraryScan).mockResolvedValue(doneJob(files))
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    const scanBtn = wrapper.findAll('button').find((btn) => btn.text().includes('库扫描'))
+    await scanBtn!.trigger('click')
+    await flushPromises()
+    expect(listUnidentified).toHaveBeenCalledTimes(2)
+
+    await rowFor(cardFor(wrapper, 'ep01.mkv'), '候选番剧').find('.candidate-single-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).not.toContain('ep01.mkv')
+
+    inFlight.resolve(inboxPage(files, 3))
+    await flushPromises()
+    expect(wrapper.text()).toContain('库扫描完成')
+    expect(wrapper.text()).not.toContain('ep01.mkv')
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(2)
+    expect(wrapper.text()).toContain('查看无法识别文件（2）')
+    wrapper.unmount()
+  })
+
+  it('按目录门闩：不同目录并行确认，同目录在途复点无效，失败只提示当前卡片', async () => {
+    const { confirmInbox, ConfirmInboxError } = await mockedLibraryApi()
+    const dirA = deferred<typeof confirmSuccess>()
+    const dirB = deferred<typeof confirmSuccess>()
+    asMock(confirmInbox).mockImplementation((req: { file_path: string }) =>
+      req.file_path === 'DirA' ? dirA.promise : dirB.promise,
+    )
+    await mockUnidentifiedPage([
+      unidentifiedFile({ file_name: 'a1.mkv', reason: 'ambiguous', file_path: 'DirA', candidates: sharedCandidates }),
+      unidentifiedFile({ file_name: 'a2.mkv', reason: 'ambiguous', file_path: 'DirA', candidates: sharedCandidates }),
+      unidentifiedFile({ file_name: 'b1.mkv', reason: 'ambiguous', file_path: 'DirB', candidates: sharedCandidates }),
+      unidentifiedFile({ file_name: 'b2.mkv', reason: 'ambiguous', file_path: 'DirB', candidates: sharedCandidates }),
+    ])
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    await rowFor(cardFor(wrapper, 'a1.mkv'), '候选番剧').find('.candidate-single-btn').trigger('click')
+    await flushPromises()
+    expect(rowFor(cardFor(wrapper, 'a2.mkv'), '候选番剧').find('.candidate-btn').attributes('disabled')).toBeDefined()
+    expect(rowFor(cardFor(wrapper, 'b1.mkv'), '候选番剧').find('.candidate-btn').attributes('disabled')).toBeUndefined()
+
+    await rowFor(cardFor(wrapper, 'b1.mkv'), '候选番剧').find('.candidate-btn').trigger('click')
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledTimes(2)
+    expect(lastConfirmRequest(confirmInbox)).toEqual({ bangumi_id: 101, file_path: 'DirB', file_names: ['b1.mkv', 'b2.mkv'] })
+
+    // 同目录复点：门闩在途，组件层与视图层都不再发请求。
+    const a2Card = wrapper.findAllComponents(InboxFileCard).find((item) => item.props('file').file_name === 'a2.mkv')
+    expect(a2Card).toBeTruthy()
+    a2Card!.vm.$emit('confirm', { bangumiId: 101, scope: 'single' })
+    await flushPromises()
+    expect(confirmInbox).toHaveBeenCalledTimes(2)
+
+    dirB.resolve(confirmSuccess)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('b1.mkv')
+    expect(wrapper.text()).not.toContain('b2.mkv')
+    expect(rowFor(cardFor(wrapper, 'a2.mkv'), '候选番剧').find('.candidate-btn').attributes('disabled')).toBeDefined()
+
+    dirA.reject(new ConfirmInboxError(9999, 'conflict', 'a1 冲突'))
+    await flushPromises()
+    expect(cardFor(wrapper, 'a1.mkv').find('.inbox-card-error').text()).toContain('a1 冲突')
+    expect(cardFor(wrapper, 'a2.mkv').find('.inbox-card-error').exists()).toBe(false)
+    expect(rowFor(cardFor(wrapper, 'a2.mkv'), '候选番剧').find('.candidate-btn').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('无法识别文件（2）')
+    wrapper.unmount()
+  })
+
+  it('删除后索引失效：已确认文件移出集合，计数、卡片错误随之同步', async () => {
+    const { confirmInbox, ConfirmInboxError } = await mockedLibraryApi()
+    await mockUnidentifiedPage(threeSiblingFiles())
+    const wrapper = mountList(true)
+    await flushPromises()
+
+    asMock(confirmInbox).mockRejectedValueOnce(new ConfirmInboxError(9999, 'upstream', '上游失败'))
+    await rowFor(cardFor(wrapper, 'ep02.mkv'), '候选番剧').find('.candidate-single-btn').trigger('click')
+    await flushPromises()
+    expect(cardFor(wrapper, 'ep02.mkv').find('.inbox-card-error').exists()).toBe(true)
+
+    await rowFor(cardFor(wrapper, 'ep02.mkv'), '候选番剧').find('.candidate-single-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('ep02.mkv')
+    expect(wrapper.findAll('.inbox-card-error')).toHaveLength(0)
+    expect(wrapper.text()).toContain('无法识别文件（2）')
+
+    const batchBtn = rowFor(cardFor(wrapper, 'ep01.mkv'), '候选番剧').find('.candidate-btn')
+    expect(batchBtn.text()).toBe('归入此番剧（同目录 2 个文件）')
+    await batchBtn.trigger('click')
+    await flushPromises()
+    expect(lastConfirmRequest(confirmInbox)).toEqual({ bangumi_id: 101, file_path: 'ShowDir', file_names: ['ep01.mkv', 'ep03.mkv'] })
+    expect(wrapper.findAll('.inbox-card')).toHaveLength(0)
     wrapper.unmount()
   })
 })
