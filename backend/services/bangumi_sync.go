@@ -36,6 +36,8 @@ type BangumiSync struct {
 	wake chan struct{}
 	// now 退避计时钟，测试可替换。
 	now func() time.Time
+	// sleep 节流等待，测试可替换；nil 时使用真实计时器。返回 false 表示 ctx 已取消。
+	sleep func(ctx context.Context, d time.Duration) bool
 
 	// retryMu 保护以下进程内退避状态（不持久化，重启后立即消费持久任务）。
 	retryMu    sync.Mutex
@@ -343,6 +345,18 @@ func (s *BangumiSync) prepareUser(round *fwgRound, batch *fwgUserBatch) *fwgUser
 		state.stopped = true
 		return state
 	}
+	// 节流等待后、紧邻请求前复核绑定：等待期间解绑/换绑则不再用旧 PAT 发请求。
+	current, linked, err := database.GetBangumiToken(userID)
+	if err != nil {
+		log.Printf("[BangumiSync] 复核令牌失败 user=%d: %v", userID, err)
+		s.scheduleGlobalRetry()
+		state.stopped = true
+		return state
+	}
+	if !linked || current != token {
+		state.stopped = true
+		return state
+	}
 	if err := s.bangumi.GetMe(token); err != nil {
 		s.handleUserError(round, state, userID, err, fwgMaxTaskID(batch))
 		return state
@@ -405,6 +419,15 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 	if !s.beforeRequest(round) {
 		return
 	}
+	// 节流等待后复核绑定、队列行与集映射，全部失效则不发请求。
+	if live, err := database.CurrentSyncTasks(key.userID, token, group.tasks); err != nil {
+		log.Printf("[BangumiSync] 复核同步任务失败: %v", err)
+		s.recordGroupFailure(key, token, groupMax)
+		return
+	} else if len(live) == 0 {
+		s.stopIfBindingChanged(state, key.userID)
+		return
+	}
 	bgmEpisodes, err := s.bangumi.ListSubjectEpisodes(token, key.bangumiID)
 	if err != nil {
 		s.handleGroupError(round, state, key, err, groupMax)
@@ -436,6 +459,10 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		return
 	}
 
+	if !s.beforeRequest(round) {
+		return
+	}
+	// 复核放在节流等待之后、紧邻 EnsureCollection。
 	current, err := database.CurrentSyncTasks(key.userID, token, matched)
 	if err != nil {
 		log.Printf("[BangumiSync] 复核同步任务失败: %v", err)
@@ -444,9 +471,6 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 	}
 	if len(current) == 0 {
 		s.stopIfBindingChanged(state, key.userID)
-		return
-	}
-	if !s.beforeRequest(round) {
 		return
 	}
 	if err := s.bangumi.EnsureCollection(token, key.bangumiID); err != nil {
@@ -458,7 +482,10 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		if round.ctx.Err() != nil {
 			return
 		}
-		// 发送前重读绑定与目标映射并核验队列行仍在；已发出的请求无法撤回，
+		if !s.beforeRequest(round) {
+			return
+		}
+		// 节流等待之后、紧邻发送前重读绑定与目标映射并核验队列行仍在；已发出的请求无法撤回，
 		// 但 ACK 同样是条件删除，不会作用于新绑定或重建后的队列。
 		live, err := database.CurrentSyncTasks(key.userID, token, chunk)
 		if err != nil {
@@ -473,9 +500,6 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 			continue
 		}
 		chapterIDs := fwgChapterIDs(live, chapterOf)
-		if !s.beforeRequest(round) {
-			return
-		}
 		if err := s.bangumi.PatchEpisodeCollection(token, key.bangumiID, chapterIDs); err != nil {
 			s.handleGroupError(round, state, key, err, groupMax)
 			return
@@ -488,6 +512,7 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 	}
 	s.clearGroupRetry(key)
 }
+
 
 // handleGroupError 组内请求错误：401/429 升级为用户级处理；读取失败不能算无映射，保留任务并退避该组。
 func (s *BangumiSync) handleGroupError(round *fwgRound, state *fwgUserState, key fwgGroupKey, err error, maxTaskID int64) {
@@ -576,16 +601,27 @@ func (s *BangumiSync) beforeRequest(round *fwgRound) bool {
 		return false
 	}
 	if round.requests > 0 && s.interval > 0 {
-		timer := time.NewTimer(s.interval)
-		select {
-		case <-round.ctx.Done():
-			timer.Stop()
+		if !s.waitThrottle(round.ctx, s.interval) {
 			return false
-		case <-timer.C:
 		}
 	}
 	round.requests++
 	return true
+}
+
+// waitThrottle 节流等待 d；ctx 取消时立即返回 false。
+func (s *BangumiSync) waitThrottle(ctx context.Context, d time.Duration) bool {
+	if s.sleep != nil {
+		return s.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (s *BangumiSync) clock() time.Time {
