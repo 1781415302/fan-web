@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { ApiError } from '../api'
@@ -12,6 +12,7 @@ import {
   startLibraryScan,
 } from '../api/library'
 import InboxFileCard, { type InboxCardError, type InboxConfirmPayload } from '../components/InboxFileCard.vue'
+import { buildInboxIndex, siblingCount, siblingNames } from '../composables/inboxIndex'
 import { useAuthStore } from '../stores/auth'
 import type { Anime } from '../types/anime'
 import type { ConfirmInboxRequest, LibraryScanResult, UnidentifiedFile } from '../types/library'
@@ -29,9 +30,14 @@ const failedCovers = ref(new Set<number>())
 const scanning = ref(false)
 const scanResult = ref<LibraryScanResult | null>(null)
 const scanError = ref('')
-const confirmingPath = ref<string | null>(null)
+// 按目录的确认门闩：不同目录允许并行确认，同目录在途时复点无效（不再用单个 confirmingPath）。
+const confirmingDirs = ref<ReadonlySet<string>>(new Set())
 const inboxItems = ref<UnidentifiedFile[]>([])
 const inboxTotal = ref(0)
+// 分页快照范围不全（见 loadInbox）时为 true：保留已拉取卡片，但禁止同目录批量提交。
+const inboxIncomplete = ref(false)
+// 两处卡片共享的候选索引，随 inboxItems 重建；卡片计数 O(1)，提交时才展开文件名集合。
+const inboxIndex = computed(() => buildInboxIndex(inboxItems.value))
 // 确认失败只渲染在对应卡片内（key 见 inboxKey），不再写页面底部 scanError。
 const cardErrors = ref<Record<string, InboxCardError>>({})
 
@@ -40,6 +46,13 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 // 过期响应到达时不得覆盖新数据（对齐 WatchView.vue 的机制）。
 let loadSerial = 0
 let scanSerial = 0
+// inboxSerial 作废过期的收件箱读取：新一轮 loadInbox、确认成功和卸载都会使在途读取失效。
+let inboxSerial = 0
+
+const INBOX_PAGE_SIZE = 100
+const INBOX_MAX_PAGES = 50
+const INBOX_INCOMPLETE_MESSAGE = '收件箱未能完整加载，已显示部分文件；同目录批量归入已停用，请使用「仅此文件」'
+const INBOX_BATCH_BLOCKED_MESSAGE = '收件箱范围不全，无法按同目录批量归入，请选择「仅此文件」'
 
 const SCAN_POLL_INTERVAL_MS = 1000
 const SCAN_POLL_TIMEOUT_MS = 15 * 60 * 1000
@@ -104,32 +117,69 @@ function progressPercent(anime: Anime) {
   return Math.min(100, Math.max(0, ((anime.watched_count ?? 0) / anime.ep_count) * 100))
 }
 
+// 去重用的精确键：目录与文件名之间用 NUL 分隔，避免 "a/b"+"c" 与 "a"+"b/c" 撞键。
+function inboxIdentity(file: UnidentifiedFile) {
+  return file.file_path + '\u0000' + file.file_name
+}
+
+function isUnidentifiedPage(value: unknown): value is { items: UnidentifiedFile[]; total: number } {
+  if (typeof value !== 'object' || value === null) return false
+  const page = value as { items?: unknown; total?: unknown }
+  return Array.isArray(page.items) && typeof page.total === 'number' && Number.isInteger(page.total) && page.total >= 0
+}
+
 async function loadInbox() {
+  const serial = ++inboxSerial
   if (!authStore.isAdmin) {
     inboxItems.value = []
     inboxTotal.value = 0
+    inboxIncomplete.value = false
     return
   }
-  // 顺序拉取全部分页：同目录批量确认（siblingFileNames）依赖完整收件箱，
-  // 只拉第一页会漏掉 100 条之后的同目录文件。maxPages 防止服务端 total 异常时无限循环。
-  const pageSize = 100
-  const maxPages = 50
+  // 顺序拉取全部分页：同目录批量确认依赖完整收件箱，只拉第一页会漏掉 100 条之后的同目录文件。
+  // 每页 100、最多 50 页；达到上限仍不完整、空页提前结束、重复键或 total 中途变化都视为范围不全：
+  // 保留已拉取的去重卡片并提示，禁止批量提交。网络或解析失败清空整批卡片。
   try {
     const all: UnidentifiedFile[] = []
+    const seen = new Set<string>()
     let total = 0
-    let page = 1
-    while (page <= maxPages) {
-      const listed = await listUnidentified(page, pageSize)
+    let firstTotal: number | null = null
+    let incomplete = false
+    let complete = false
+    for (let page = 1; page <= INBOX_MAX_PAGES; page++) {
+      const listed: unknown = await listUnidentified(page, INBOX_PAGE_SIZE)
+      if (serial !== inboxSerial) return
+      if (!isUnidentifiedPage(listed)) throw new ApiError(-1, '未识别文件响应格式错误')
       total = listed.total
-      all.push(...listed.items)
-      if (all.length >= total || listed.items.length === 0) break
-      page++
+      for (const item of listed.items) {
+        const identity = inboxIdentity(item)
+        if (seen.has(identity)) {
+          incomplete = true
+          continue
+        }
+        seen.add(identity)
+        all.push(item)
+      }
+      if (firstTotal === null) firstTotal = listed.total
+      else if (listed.total !== firstTotal) {
+        incomplete = true
+        break
+      }
+      if (all.length >= total) {
+        complete = true
+        break
+      }
+      if (listed.items.length === 0) break
     }
+    if (!complete) incomplete = true
     inboxItems.value = all
     inboxTotal.value = total
+    inboxIncomplete.value = incomplete
   } catch (e: unknown) {
+    if (serial !== inboxSerial) return
     inboxItems.value = []
     inboxTotal.value = 0
+    inboxIncomplete.value = false
     scanError.value = e instanceof ApiError ? e.message : '加载未识别文件失败'
   }
 }
@@ -180,25 +230,25 @@ function inboxKey(file: UnidentifiedFile) {
   return `${file.file_path}/${file.file_name}`
 }
 
-function isConfirming(filePath: string) {
-  return confirmingPath.value !== null && confirmingPath.value === filePath
+// 目录键与 inboxIndex 一致：反斜杠统一为 /，空目录有效。
+function dirOf(filePath: string) {
+  return filePath.replace(/\\/g, '/')
 }
 
-// 默认批量范围：同 file_path 且候选列表含该 bangumi id 的全部收件箱文件；
-// 被点击的文件本身总是包含在内（手动搜索选中的条目可能不在任何候选里）。
-function siblingFileNames(file: UnidentifiedFile, bangumiId: number) {
-  const names: string[] = []
-  for (const item of inboxItems.value) {
-    if (item.file_path !== file.file_path) continue
-    if (!(item.candidates ?? []).some((candidate) => candidate.id === bangumiId)) continue
-    if (!names.includes(item.file_name)) names.push(item.file_name)
-  }
-  if (!names.includes(file.file_name)) names.unshift(file.file_name)
-  return names
+function isConfirming(file: UnidentifiedFile) {
+  return confirmingDirs.value.has(dirOf(file.file_path))
 }
 
+function setDirConfirming(dir: string, confirming: boolean) {
+  const next = new Set(confirmingDirs.value)
+  if (confirming) next.add(dir)
+  else next.delete(dir)
+  confirmingDirs.value = next
+}
+
+// 卡片回调保持 (bangumiId) => number：只查共享索引计数，不展开集合。
 function siblingCountFor(file: UnidentifiedFile) {
-  return (bangumiId: number) => siblingFileNames(file, bangumiId).length
+  return (bangumiId: number) => siblingCount(inboxIndex.value, file, bangumiId)
 }
 
 function setCardError(file: UnidentifiedFile, cardError: InboxCardError | null) {
@@ -208,14 +258,15 @@ function setCardError(file: UnidentifiedFile, cardError: InboxCardError | null) 
   cardErrors.value = next
 }
 
-function removeConfirmedFiles(filePath: string, fileNames: string[]) {
+// 移除实际已确认的文件，同步计数与卡片错误；inboxIndex 随 inboxItems 自动重建。
+function removeConfirmedFiles(dir: string, fileNames: string[]) {
   const confirmed = new Set(fileNames)
-  const isConfirmed = (item: UnidentifiedFile) => item.file_path === filePath && confirmed.has(item.file_name)
-  const removed = inboxItems.value.filter(isConfirmed).length
+  const isConfirmed = (item: UnidentifiedFile) => dirOf(item.file_path) === dir && confirmed.has(item.file_name)
+  const removed = inboxItems.value.filter(isConfirmed)
   inboxItems.value = inboxItems.value.filter((item) => !isConfirmed(item))
-  inboxTotal.value = Math.max(0, inboxTotal.value - removed)
+  inboxTotal.value = Math.max(0, inboxTotal.value - removed.length)
   const nextErrors = { ...cardErrors.value }
-  for (const name of fileNames) delete nextErrors[`${filePath}/${name}`]
+  for (const item of removed) delete nextErrors[inboxKey(item)]
   cardErrors.value = nextErrors
 }
 
@@ -229,10 +280,17 @@ function toCardError(e: unknown): InboxCardError {
 // 收件箱确认走原子接口 confirmInbox：建档 + 限定文件扫描 + 失败回滚都在服务端完成。
 // 失败时不再调用 createAnime / scanAnime（旧两步流程已废弃），错误只渲染在该卡片内。
 async function confirmCandidate(file: UnidentifiedFile, payload: InboxConfirmPayload) {
-  if (isConfirming(file.file_path)) return
-  confirmingPath.value = file.file_path
+  const dir = dirOf(file.file_path)
+  if (confirmingDirs.value.has(dir)) return
+  // 范围不全时同目录集合可能漏文件：只接受显式 scope=single。
+  if (inboxIncomplete.value && payload.scope !== 'single') {
+    setCardError(file, { message: INBOX_BATCH_BLOCKED_MESSAGE })
+    return
+  }
+  setDirConfirming(dir, true)
   setCardError(file, null)
-  const fileNames = payload.scope === 'single' ? [file.file_name] : siblingFileNames(file, payload.bangumiId)
+  const fileNames =
+    payload.scope === 'single' ? [file.file_name] : siblingNames(inboxIndex.value, file, payload.bangumiId)
   const req: ConfirmInboxRequest = {
     bangumi_id: payload.bangumiId,
     file_path: file.file_path,
@@ -241,7 +299,9 @@ async function confirmCandidate(file: UnidentifiedFile, payload: InboxConfirmPay
   if (payload.episodeOffset !== undefined) req.episode_offset = payload.episodeOffset
   try {
     await confirmInbox(req)
-    removeConfirmedFiles(file.file_path, fileNames)
+    // 提交成功令在途读失效：确认前发起的读取可能仍含已确认文件，不得回写。
+    ++inboxSerial
+    removeConfirmedFiles(dir, fileNames)
     if (scanResult.value) {
       scanResult.value = { ...scanResult.value, unidentified: inboxItems.value }
     }
@@ -249,7 +309,7 @@ async function confirmCandidate(file: UnidentifiedFile, payload: InboxConfirmPay
   } catch (e: unknown) {
     setCardError(file, toCardError(e))
   } finally {
-    if (confirmingPath.value === file.file_path) confirmingPath.value = null
+    setDirConfirming(dir, false)
   }
 }
 
@@ -260,6 +320,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   ++loadSerial
   ++scanSerial
+  ++inboxSerial
   if (searchTimer) clearTimeout(searchTimer)
 })
 </script>
@@ -322,6 +383,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <p class="scan-skipped">跳过 {{ scanResult.skipped }} 个已关联文件</p>
+      <p v-if="inboxIncomplete" class="inbox-incomplete" role="status">{{ INBOX_INCOMPLETE_MESSAGE }}</p>
       <details v-if="inboxItems.length > 0" class="unidentified-details" open>
         <summary>查看无法识别文件（{{ inboxTotal }}）</summary>
         <ul class="unidentified-list">
@@ -329,7 +391,7 @@ onBeforeUnmount(() => {
             <InboxFileCard
               :file="file"
               :sibling-count="siblingCountFor(file)"
-              :confirming="isConfirming(file.file_path)"
+              :confirming="isConfirming(file)"
               :error="cardErrors[inboxKey(file)] ?? null"
               @confirm="confirmCandidate(file, $event)"
             />
@@ -343,6 +405,7 @@ onBeforeUnmount(() => {
       class="scan-result"
       aria-label="未识别文件"
     >
+      <p v-if="inboxIncomplete" class="inbox-incomplete" role="status">{{ INBOX_INCOMPLETE_MESSAGE }}</p>
       <details class="unidentified-details" open>
         <summary>无法识别文件（{{ inboxTotal }}）</summary>
         <ul class="unidentified-list">
@@ -350,7 +413,7 @@ onBeforeUnmount(() => {
             <InboxFileCard
               :file="file"
               :sibling-count="siblingCountFor(file)"
-              :confirming="isConfirming(file.file_path)"
+              :confirming="isConfirming(file)"
               :error="cardErrors[inboxKey(file)] ?? null"
               @confirm="confirmCandidate(file, $event)"
             />
@@ -602,6 +665,12 @@ onBeforeUnmount(() => {
   margin-top: 18px;
   padding-top: 14px;
   border-top: 1px solid var(--border-color);
+}
+
+.inbox-incomplete {
+  margin-top: 14px;
+  color: var(--warning-color);
+  font-size: 13px;
 }
 
 .unidentified-details {
