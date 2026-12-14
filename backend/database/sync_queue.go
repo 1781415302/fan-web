@@ -285,6 +285,44 @@ func CurrentSyncTasks(userID int64, expectedToken string, tasks []SyncTask) ([]S
 	return result, nil
 }
 
+// ExistingSyncTasks 返回仍在队列中的任务（只按 id、user_id、episode_id 匹配，不校验绑定与集映射），
+// 保持输入顺序；供同步层区分“任务已删除”与“任务仍在但映射已变化”。
+func ExistingSyncTasks(userID int64, tasks []SyncTask) ([]SyncTask, error) {
+	result := make([]SyncTask, 0, len(tasks))
+	if len(tasks) == 0 {
+		return result, nil
+	}
+	idsJSON, err := fwgTaskIDsJSON(tasks)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := DB.Query(`
+		SELECT id, episode_id FROM bangumi_sync_outbox
+		WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))
+	`, userID, idsJSON)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	episodeOf := make(map[int64]int64, len(tasks))
+	for rows.Next() {
+		var id, episodeID int64
+		if err := rows.Scan(&id, &episodeID); err != nil {
+			return nil, err
+		}
+		episodeOf[id] = episodeID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, task := range tasks {
+		if episodeID, ok := episodeOf[task.ID]; ok && task.UserID == userID && episodeID == task.EpisodeID {
+			result = append(result, task)
+		}
+	}
+	return result, nil
+}
+
 // AckSyncTasks 只删除归属、绑定、队列行及当前集映射仍匹配的任务，返回实际删除数（契约 4.4）。
 // 少删不报错：被换绑、重建或映射变化的行保留给后续轮次。
 func AckSyncTasks(userID int64, expectedToken string, tasks []SyncTask) (deleted int, err error) {

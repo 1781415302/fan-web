@@ -223,6 +223,12 @@ func (s *BangumiSync) drainRound(ctx context.Context) {
 		groups: make(map[fwgGroupKey]bool),
 		failed: make(map[fwgGroupKey]bool),
 	}
+	defer func() {
+		// 本轮发现仍有效但映射已变的任务：唤醒下一轮按新映射重新读取（容量 1 合并，Run 立即进入下一轮）。
+		if round.resync {
+			s.Wake()
+		}
+	}()
 	var cursor int64
 	for {
 		if ctx.Err() != nil {
@@ -254,6 +260,8 @@ type fwgRound struct {
 	groups   map[fwgGroupKey]bool // true = 本轮跳过该组
 	// failed 本轮已记录失败的分组：同组后续分页成功不得清除前页失败的退避。
 	failed map[fwgGroupKey]bool
+	// resync 本轮发现队列行仍在、绑定未变但映射已变的任务，轮末唤醒下一轮重新读取。
+	resync bool
 }
 
 type fwgUserState struct {
@@ -430,14 +438,13 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		log.Printf("[BangumiSync] 复核同步任务失败: %v", err)
 		s.failGroup(round, key, token, groupMax)
 		return
-	} else if len(live) == 0 {
-		s.stopIfBindingChanged(state, key.userID)
+	} else if s.handleStaleTasks(round, state, key, group.tasks, live) || len(live) == 0 {
 		return
 	}
 	bgmEpisodes, err := s.bangumi.listSubjectEpisodes(token, key.bangumiID, syncTaskGuard(key.userID, token, group.tasks))
 	if err != nil {
 		if errors.Is(err, errSyncTasksStale) {
-			s.stopIfBindingChanged(state, key.userID)
+			s.handleStaleTasks(round, state, key, group.tasks, nil)
 			return
 		}
 		s.handleGroupError(round, state, key, err, groupMax)
@@ -479,13 +486,12 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 		s.failGroup(round, key, token, groupMax)
 		return
 	}
-	if len(current) == 0 {
-		s.stopIfBindingChanged(state, key.userID)
+	if s.handleStaleTasks(round, state, key, matched, current) || len(current) == 0 {
 		return
 	}
 	if err := s.bangumi.ensureCollection(token, key.bangumiID, syncTaskGuard(key.userID, token, current)); err != nil {
 		if errors.Is(err, errSyncTasksStale) {
-			s.stopIfBindingChanged(state, key.userID)
+			s.handleStaleTasks(round, state, key, current, nil)
 			return
 		}
 		s.handleGroupError(round, state, key, err, groupMax)
@@ -507,10 +513,10 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 			s.failGroup(round, key, token, groupMax)
 			return
 		}
+		if s.handleStaleTasks(round, state, key, chunk, live) {
+			return
+		}
 		if len(live) == 0 {
-			if s.stopIfBindingChanged(state, key.userID) {
-				return
-			}
 			continue
 		}
 		chapterIDs := fwgChapterIDs(live, chapterOf)
@@ -558,6 +564,44 @@ func (s *BangumiSync) stopIfBindingChanged(state *fwgUserState, userID int64) bo
 	if err != nil || !linked || current != state.token {
 		state.stopped = true
 		return true
+	}
+	return false
+}
+
+// handleStaleTasks 复核结果少于待发任务时区分三种情况：
+//   - 绑定已变（解绑/换绑）：停止该用户后续批次，不退避、不安排重读，返回 true；
+//   - 队列行已删除：静默丢弃；
+//   - 队列行仍在、绑定未变但映射已变：标记本轮结束后唤醒下一轮重新读取（每轮至多一次）。
+//
+// 下一轮按新映射读取任务，只有映射再次变化才会再次触发，不会空转。
+func (s *BangumiSync) handleStaleTasks(round *fwgRound, state *fwgUserState, key fwgGroupKey, checked, live []database.SyncTask) bool {
+	if len(live) >= len(checked) {
+		return false
+	}
+	if s.stopIfBindingChanged(state, key.userID) {
+		return true
+	}
+	if round.resync {
+		return false
+	}
+	liveIDs := make(map[int64]bool, len(live))
+	for _, task := range live {
+		liveIDs[task.ID] = true
+	}
+	stale := make([]database.SyncTask, 0, len(checked)-len(live))
+	for _, task := range checked {
+		if !liveIDs[task.ID] {
+			stale = append(stale, task)
+		}
+	}
+	existing, err := database.ExistingSyncTasks(key.userID, stale)
+	if err != nil {
+		log.Printf("[BangumiSync] 复核失效任务失败: %v", err)
+		s.scheduleGlobalRetry()
+		return false
+	}
+	if len(existing) > 0 {
+		round.resync = true
 	}
 	return false
 }
