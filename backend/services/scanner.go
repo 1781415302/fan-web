@@ -365,9 +365,11 @@ type scanOptions struct {
 	// trustedBindings 非 nil 时（仅配合 trustedTarget）：未关联文件直接采用同一次请求预览得出的章节绑定，
 	// 不再重新解释章节；仍须逐个文件命中绑定，且照常经过归属过滤、查重与 Reconcile 快照校验。
 	trustedBindings []matching.EpisodeBinding
-	// stage0Unimplemented 非空时 ScanForAnime 直接返回该错误：契约骨架阶段的新选项尚未实现，
-	// 禁止静默忽略后返回假成功。由 FA3 实现对应选项后移除。
-	stage0Unimplemented string
+	// scoped 限定导入模式（WithScopedImport）：目标在盘旧行原值保留，不更正编号、不推断改名，
+	// 只解释 onlyFiles 指定的新文件；必须配合非空 onlyFiles。
+	scoped bool
+	// ctx 非 nil 时作为本次 openMatchingSession 的上下文（WithScanContext）；nil 用 context.Background()。
+	ctx context.Context
 }
 
 // errEpisodeOffsetNotApplicable 偏移适用性不满足时的说明（包装 ErrMatchReviewRequired）。
@@ -425,36 +427,96 @@ func WithTrustedBindings(bindings []matching.EpisodeBinding) ScanOption {
 
 // WithScopedImport 限定导入模式（Confirm、Assist 提交和预览）：必须同时给非空 WithOnlyFiles；
 // 只解释指定的新文件，目标在盘旧行原值保留（契约 4.1）。
-// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管；当前传入即令 ScanForAnime 返回未实现错误。
+// 不对旧行更正编号、不推断改名、不因未选文件的证据阻断；缺失旧行的集号仍占用，新绑定撞号 → ErrMatchReviewRequired。
 func WithScopedImport() ScanOption {
 	return func(o *scanOptions) {
-		o.stage0Unimplemented = "FW_STAGE0: WithScopedImport 尚未实现"
+		o.scoped = true
 	}
 }
 
 // WithScanContext 指定本次扫描的上下文，只在本次 openMatchingSession 使用；
-// nil 兼容旧入口用 context.Background()（契约 4.1）。
-// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管；当前传入即令 ScanForAnime 返回未实现错误。
+// nil 兼容旧入口用 context.Background()（契约 4.1）。上下文已取消时 ScanForAnime 返回 ErrMatchUpstream 包装错误。
 func WithScanContext(ctx context.Context) ScanOption {
-	_ = ctx
 	return func(o *scanOptions) {
-		o.stage0Unimplemented = "FW_STAGE0: WithScanContext 尚未实现"
+		o.ctx = ctx
 	}
 }
 
+// errMissingFilesUntrusted 显式清理复核时目录或旧文件状态不可信（权限失败、符号链接、无效旧名、
+// 非普通文件、目录不可读、无任何仍存在的已绑定视频）；调用方应拒绝清理。
+var errMissingFilesUntrusted = errors.New("目录状态不可信，拒绝清理")
+
 // PresentVideoFiles 复用 listPresentVideoFiles 返回目录内完整排序的视频文件名（契约 4.1）。
-// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管。
 func (s *ScannerService) PresentVideoFiles(dir string) ([]string, error) {
-	_ = dir
-	return nil, errors.New("FW_STAGE0: PresentVideoFiles 尚未实现")
+	if s == nil {
+		return nil, fmt.Errorf("ScannerService 为空")
+	}
+	_, names, err := s.listPresentVideoFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{}, names...), nil
 }
 
 // MissingFiles 逐个旧 basename 复核，返回明确不存在的剧集 ID（升序）（契约 4.1）。
-// FW_STAGE0：契约骨架，尚未实现，由 FA3 接管。
+// 每个旧名都在 resolveDirectory 解析出的目录内 Lstat：仅 IsNotExist 列为缺失；权限失败、符号链接、
+// 无效旧名、非普通文件、目录不可读、无任何仍存在的已绑定视频均返回 errMissingFilesUntrusted 包装错误。
+// existing 为空直接返回空列表（不访问目录）。
 func (s *ScannerService) MissingFiles(dir string, existing []models.Episode) ([]int64, error) {
-	_ = dir
-	_ = existing
-	return nil, errors.New("FW_STAGE0: MissingFiles 尚未实现")
+	if s == nil {
+		return nil, fmt.Errorf("ScannerService 为空")
+	}
+	if len(existing) == 0 {
+		return []int64{}, nil
+	}
+	fullPath, err := s.resolveDirectory(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errMissingFilesUntrusted, err)
+	}
+	// 目录必须可读：读不了目录时 Lstat 的 IsNotExist 结论也不可信。
+	if _, err := os.ReadDir(fullPath); err != nil {
+		return nil, fmt.Errorf("%w: 读取目录失败: %v", errMissingFilesUntrusted, err)
+	}
+
+	missing := make([]int64, 0)
+	stillPresent := 0
+	for _, ep := range existing {
+		name := ep.FilePath
+		if !validEpisodeBaseName(name) {
+			return nil, fmt.Errorf("%w: 无效的旧文件名 %q", errMissingFilesUntrusted, name)
+		}
+		info, err := os.Lstat(filepath.Join(fullPath, name))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				missing = append(missing, ep.ID)
+				continue
+			}
+			return nil, fmt.Errorf("%w: 读取文件 %q 失败: %v", errMissingFilesUntrusted, name, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: 文件 %q 是符号链接", errMissingFilesUntrusted, name)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: 文件 %q 不是普通文件", errMissingFilesUntrusted, name)
+		}
+		stillPresent++
+	}
+	if stillPresent == 0 {
+		return nil, fmt.Errorf("%w: 没有任何仍存在的已绑定视频", errMissingFilesUntrusted)
+	}
+	sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+	return missing, nil
+}
+
+// validEpisodeBaseName 剧集 FilePath 必须是不含分隔符、NUL 与 .. 段的纯文件名。
+func validEpisodeBaseName(name string) bool {
+	if strings.TrimSpace(name) == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\\x00") {
+		return false
+	}
+	return filepath.Base(name) == name && !filepath.IsAbs(name)
 }
 
 // episodeOffsetApplicable 偏移适用性：被平移（NumberSingle）文件的原始集号必须全部 > epCount（epCount>0）。
@@ -508,8 +570,16 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 	if s == nil {
 		return empty, fmt.Errorf("ScannerService 为空")
 	}
-	if options.stage0Unimplemented != "" {
-		return empty, errors.New(options.stage0Unimplemented)
+	if options.scoped && len(options.onlyFiles) == 0 {
+		// 限定导入必须给出非空文件集：空集合绝不能退化为 WithOnlyFiles(nil) 的“不限定”。
+		return empty, fmt.Errorf("%w: 限定导入缺少指定文件", ErrMatchReviewRequired)
+	}
+	scanCtx := options.ctx
+	if scanCtx == nil {
+		scanCtx = context.Background()
+	}
+	if err := scanCtx.Err(); err != nil {
+		return empty, fmt.Errorf("%w: 请求已取消: %v", ErrMatchUpstream, err)
 	}
 	if s.matching == nil {
 		return empty, fmt.Errorf("ScanForAnime 需要 MatchingRuntime（v2）")
@@ -548,7 +618,7 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 	var sess *MatchingSession
 	getSession := func() *MatchingSession {
 		if sess == nil {
-			sess = s.openMatchingSession(context.Background())
+			sess = s.openMatchingSession(scanCtx)
 		}
 		return sess
 	}
@@ -578,7 +648,10 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 		}
 		if presentSet[ep.FilePath] {
 			kept := ep
-			kept.EpNumber = correctKept(ep)
+			if !options.scoped {
+				// 限定导入保留旧行原值：不对旧行 correctKept。
+				kept.EpNumber = correctKept(ep)
+			}
 			desired = append(desired, kept)
 		} else {
 			missing = append(missing, ep)
@@ -606,7 +679,13 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 	if s.matching != nil {
 		catalog = s.matching.Catalog()
 	}
-	renames, claimedNew, _, identityConflict := proveEpisodeRenames(anime.FilePath, missing, free, catalog)
+	var renames []database.EpisodeRename
+	claimedNew := map[string]bool{}
+	identityConflict := false
+	if !options.scoped {
+		// 限定导入不推断 rename，也不因未选文件的改名证据阻断。
+		renames, claimedNew, _, identityConflict = proveEpisodeRenames(anime.FilePath, missing, free, catalog)
+	}
 	if identityConflict {
 		return empty, fmt.Errorf("%w: 同号文件替换无法证明作品身份", ErrMatchReviewRequired)
 	}
@@ -724,6 +803,12 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 	if err := validateDesiredUnique(desired, newBindings); err != nil {
 		return empty, err
 	}
+	if options.scoped {
+		// 限定导入：缺失旧行（RemoveMissing=false 保留）的集号仍占用，新绑定撞号需人工复核。
+		if err := scopedMissingNumberConflict(desired, missing); err != nil {
+			return empty, err
+		}
+	}
 
 	// 全新目标没有任何可加入文件 → ReviewRequired（不伪报扫描成功）
 	if len(existing) == 0 && len(desired) == 0 {
@@ -742,6 +827,26 @@ func (s *ScannerService) ScanForAnime(anime models.Anime, existing []models.Epis
 		PresentFiles: append([]string(nil), present...),
 		Renames:      renames,
 	}, nil
+}
+
+// scopedMissingNumberConflict 限定导入下新文件（ID=0）不得占用缺失旧行的集号。
+func scopedMissingNumberConflict(desired, missing []models.Episode) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	occupied := make(map[int]string, len(missing))
+	for _, ep := range missing {
+		occupied[ep.EpNumber] = ep.FilePath
+	}
+	for _, ep := range desired {
+		if ep.ID != 0 {
+			continue
+		}
+		if old, ok := occupied[ep.EpNumber]; ok {
+			return fmt.Errorf("%w: 集号 %d 已被缺失的旧剧集 %s 占用", ErrMatchReviewRequired, ep.EpNumber, old)
+		}
+	}
+	return nil
 }
 
 // trustedTargetBindings 受信任目标模式下解释未关联文件（§4.5 ScanForAnime 受信任规则 2–5）：
