@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +8,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fan_web/api/api_client.dart';
 import 'package:fan_web/api/progress_api.dart';
+import 'package:fan_web/models/anime.dart';
+import 'package:fan_web/models/session_stamp.dart';
+import 'package:fan_web/models/user.dart';
 import 'package:fan_web/providers/anime_provider.dart';
 import 'package:fan_web/providers/auth_provider.dart';
 import 'package:fan_web/services/progress_outbox.dart';
@@ -16,18 +20,31 @@ void main() {
   late ProgressOutbox outbox;
   late ApiClient apiClient;
   late _RecordingProgressApi progressApi;
+  late SharedPreferences prefs;
+
+  // 现有进度测试统一注入与 syncAll 参数一致的有效身份：同一个 ApiClient 配置
+  // 匹配的地址和 token，另注入固定 AuthState（契约 5.6 第 6 条）。
+  ProviderContainer buildContainer(SharedPreferences preferences) {
+    return ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(preferences),
+        apiClientProvider.overrideWithValue(apiClient),
+        progressApiProvider.overrideWithValue(progressApi),
+        authProvider.overrideWith(
+          () => _SwitchableAuthNotifier(_authFor('http://a', 1, 'token')),
+        ),
+      ],
+    );
+  }
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
-    apiClient = ApiClient();
+    prefs = await SharedPreferences.getInstance();
+    apiClient = ApiClient()
+      ..configure('http://a')
+      ..setToken('token');
     progressApi = _RecordingProgressApi(apiClient);
-    container = ProviderContainer(
-      overrides: [
-        sharedPreferencesProvider.overrideWithValue(prefs),
-        progressApiProvider.overrideWithValue(progressApi),
-      ],
-    );
+    container = buildContainer(prefs);
     outbox = container.read(progressOutboxProvider);
   });
 
@@ -362,8 +379,7 @@ void main() {
     test('permanent 1002 removes the record and continues to next', () async {
       await outbox.save(record10);
       await outbox.save(record11);
-      progressApi.errorsByEpisode[10] =
-          const ApiException(1002, '集数不存在');
+      progressApi.errorsByEpisode[10] = const ApiException(1002, '集数不存在');
 
       await outbox.syncAll('http://a', 1, 'token');
 
@@ -394,8 +410,7 @@ void main() {
     test('401 business error stops the round', () async {
       await outbox.save(record10);
       await outbox.save(record11);
-      progressApi.errorsByEpisode[10] =
-          const ApiException(2001, '登录状态已失效');
+      progressApi.errorsByEpisode[10] = const ApiException(2001, '登录状态已失效');
 
       await outbox.syncAll('http://a', 1, 'token');
 
@@ -432,8 +447,7 @@ void main() {
 
     test('permanently failed record is not resent on later sync', () async {
       await outbox.save(record10);
-      progressApi.errorsByEpisode[10] =
-          const ApiException(1002, '集数不存在');
+      progressApi.errorsByEpisode[10] = const ApiException(1002, '集数不存在');
 
       await outbox.syncAll('http://a', 1, 'token');
       expect(progressApi.reportedEpisodeIds, [10]);
@@ -444,12 +458,626 @@ void main() {
       expect(progressApi.reportedEpisodeIds, [10]);
     });
   });
+  group('FWQ 本地断点与补报', () {
+    const ownerA = SessionStamp(
+      serverUrl: 'http://a',
+      userId: 1,
+      token: 'token',
+      generation: 1,
+    );
+
+    _SwitchableAuthNotifier authNotifier() =>
+        container.read(authProvider.notifier) as _SwitchableAuthNotifier;
+
+    PendingProgress progressOf(
+      int episodeId,
+      int position, {
+      bool watched = false,
+      String serverUrl = 'http://a',
+      int userId = 1,
+    }) => PendingProgress(
+      serverUrl: serverUrl,
+      userId: userId,
+      episodeId: episodeId,
+      position: position,
+      watched: watched,
+      updatedAt: '2000-01-01T00:00:00Z',
+    );
+
+    Map<String, dynamic> rawStore(String key) {
+      final raw = prefs.getString(key);
+      if (raw == null) {
+        return <String, dynamic>{};
+      }
+      return Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    }
+
+    // 切到用户 8：AuthState 与 ApiClient 票据同时切换。
+    void switchToUser8() {
+      apiClient.setToken('token-8');
+      authNotifier().switchTo(
+        _authFor('http://a', 8, 'token-8', generation: 2),
+      );
+    }
+
+    test('保存 720 后离线重开恢复 720，新写为严格 UTC 时间戳', () async {
+      expect(await outbox.persist(ownerA, progressOf(10, 720)), isTrue);
+      final stored = rawStore('progress_outbox_v1')['http://a|1|10'] as Map;
+      expect(stored['position'], 720);
+      expect((stored['updated_at'] as String).endsWith('Z'), isTrue);
+      expect(stored['updated_at'], isNot('2000-01-01T00:00:00Z'));
+
+      // 模拟进程重启：新容器、新发件箱，同一份 SharedPreferences。
+      container.dispose();
+      container = buildContainer(prefs);
+      outbox = container.read(progressOutboxProvider);
+      final snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.pending, isTrue);
+      expect(snap.local?.position, 720);
+      expect(progressApi.reports, isEmpty);
+    });
+
+    test('主动 seek 到 8 秒并暂停后下次允许 8；0 不清正断点；watched 取或', () async {
+      expect(
+        await outbox.persist(ownerA, progressOf(10, 720, watched: true)),
+        isTrue,
+      );
+      expect(await outbox.persist(ownerA, progressOf(10, 8)), isTrue);
+      var snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.local?.position, 8);
+      expect(snap.local?.watched, isTrue);
+
+      expect(await outbox.persist(ownerA, progressOf(10, 0)), isTrue);
+      snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.local?.position, 8);
+      expect(snap.local?.watched, isTrue);
+    });
+
+    test('同秒两次更新：时间戳严格递增至少 1 微秒，重复快照合并不重写', () async {
+      await Future.wait([
+        outbox.persist(ownerA, progressOf(10, 100)),
+        outbox.persist(ownerA, progressOf(10, 101)),
+      ]);
+      final first = await outbox.snapshot(ownerA, 10);
+      expect(first.local?.position, 101);
+
+      expect(await outbox.persist(ownerA, progressOf(10, 102)), isTrue);
+      final second = await outbox.snapshot(ownerA, 10);
+      final t1 = DateTime.parse(first.local!.updatedAt);
+      final t2 = DateTime.parse(second.local!.updatedAt);
+      expect(t1.isUtc && t2.isUtc, isTrue);
+      expect(t2.difference(t1).inMicroseconds, greaterThanOrEqualTo(1));
+
+      // 同一快照重复触发（定时器/暂停/退出）：合并为一次，不产生新写。
+      expect(await outbox.persist(ownerA, progressOf(10, 102)), isTrue);
+      final third = await outbox.snapshot(ownerA, 10);
+      expect(third.local?.updatedAt, second.local?.updatedAt);
+      expect(third.revision, second.revision);
+
+      // 旧值晚于本机时钟（同秒 ACK 歧义的极端情形）：新写必须恰好晚 1 微秒以上。
+      await outbox.save(
+        const PendingProgress(
+          serverUrl: 'http://a',
+          userId: 1,
+          episodeId: 20,
+          position: 10,
+          watched: false,
+          updatedAt: '2999-01-01T00:00:00.000001Z',
+        ),
+      );
+      expect(await outbox.persist(ownerA, progressOf(20, 11)), isTrue);
+      final future1 = await outbox.snapshot(ownerA, 20);
+      expect(future1.local?.updatedAt, '2999-01-01T00:00:00.000002Z');
+      expect(await outbox.persist(ownerA, progressOf(20, 12)), isTrue);
+      final future2 = await outbox.snapshot(ownerA, 20);
+      expect(future2.local?.updatedAt, '2999-01-01T00:00:00.000003Z');
+    });
+
+    test('persist 身份不匹配或会话失效返回 false 且不落盘', () async {
+      expect(
+        await outbox.persist(ownerA, progressOf(10, 30, userId: 2)),
+        isFalse,
+      );
+      expect(
+        await outbox.persist(ownerA, progressOf(10, 30, serverUrl: 'http://b')),
+        isFalse,
+      );
+      const staleGeneration = SessionStamp(
+        serverUrl: 'http://a',
+        userId: 1,
+        token: 'token',
+        generation: 0,
+      );
+      expect(
+        await outbox.persist(staleGeneration, progressOf(10, 30)),
+        isFalse,
+      );
+      // 入链后、实际写前身份切换：放弃写入。
+      final queued = outbox.persist(ownerA, progressOf(11, 40));
+      switchToUser8();
+      expect(await queued, isFalse);
+      expect(prefs.getString('progress_outbox_v1'), isNull);
+    });
+
+    test('ApiClient 地址不匹配时 persist 失效（AuthState 一致也不行）', () async {
+      apiClient.configure('http://b');
+      expect(await outbox.persist(ownerA, progressOf(10, 30)), isFalse);
+      expect(prefs.getString('progress_outbox_v1'), isNull);
+    });
+
+    test('存储拒绝：setString 返回 false 或抛错均抛 StateError，内存不假成功', () async {
+      for (final mode in _FailMode.values) {
+        final flaky = _FlakyPreferences(
+          prefs,
+          failingKey: 'progress_outbox_v1',
+          mode: mode,
+        );
+        container.dispose();
+        container = buildContainer(flaky);
+        outbox = container.read(progressOutboxProvider);
+
+        await expectLater(
+          outbox.persist(ownerA, progressOf(10, 720)),
+          throwsA(isA<StateError>()),
+        );
+        expect(prefs.getString('progress_outbox_v1'), isNull);
+        final snap = await outbox.snapshot(ownerA, 10);
+        expect(snap.local, isNull);
+        expect(snap.pending, isFalse);
+        expect(await outbox.flushEpisode(ownerA, 10), isFalse);
+        expect(progressApi.reports, isEmpty);
+      }
+    });
+
+    test('整份不可解析禁止空写覆盖；单条损坏跳过', () async {
+      await prefs.setString('progress_outbox_v1', 'not-json');
+      await expectLater(
+        outbox.persist(ownerA, progressOf(10, 30)),
+        throwsA(isA<StateError>()),
+      );
+      await outbox.save(progressOf(10, 30));
+      await outbox.clearForUser(1, 'http://a');
+      expect(prefs.getString('progress_outbox_v1'), 'not-json');
+
+      await prefs.setString(
+        'progress_outbox_v1',
+        jsonEncode({
+          'ok': progressOf(10, 30).toJson(),
+          'bad-user': {...progressOf(11, 30).toJson(), 'user_id': 0},
+          'bad-type': {...progressOf(12, 30).toJson(), 'watched': 'yes'},
+          'missing': {'server_url': 'http://a', 'user_id': 1},
+          'scalar': 3,
+        }),
+      );
+      final pending = await outbox.getPending('http://a', 1);
+      expect(pending.map((r) => r.episodeId), [10]);
+    });
+
+    test('flushEpisode 只在确认发送 watched=true 时返回 true，网络错误不抛', () async {
+      await outbox.persist(ownerA, progressOf(10, 300));
+      expect(await outbox.flushEpisode(ownerA, 10), isFalse);
+      expect(progressApi.reports.single, (10, 300, false, 'token'));
+      var snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.pending, isFalse);
+      expect(snap.local?.position, 300);
+
+      await outbox.persist(ownerA, progressOf(11, 1400, watched: true));
+      expect(await outbox.flushEpisode(ownerA, 11), isTrue);
+
+      await outbox.persist(ownerA, progressOf(12, 50, watched: true));
+      progressApi.errorsByEpisode[12] = DioException(
+        requestOptions: RequestOptions(path: '/api/progress/12'),
+        type: DioExceptionType.connectionTimeout,
+      );
+      expect(await outbox.flushEpisode(ownerA, 12), isFalse);
+      snap = await outbox.snapshot(ownerA, 12);
+      expect(snap.pending, isTrue);
+
+      // 无记录可发：不发请求，返回 false。
+      final before = progressApi.reports.length;
+      expect(await outbox.flushEpisode(ownerA, 99), isFalse);
+      expect(progressApi.reports.length, before);
+    });
+
+    test('flushEpisode 同键已发送中只安排一次后继，后继取最新合并值', () async {
+      await outbox.persist(ownerA, progressOf(10, 100));
+      progressApi.pauseReports();
+      final inflight = outbox.flushEpisode(ownerA, 10);
+      await progressApi.reportStarted.future;
+
+      await outbox.persist(ownerA, progressOf(10, 200));
+      await outbox.persist(ownerA, progressOf(10, 300, watched: true));
+      final successor = outbox.flushEpisode(ownerA, 10);
+      final merged = outbox.flushEpisode(ownerA, 10);
+      expect(identical(successor, merged), isTrue);
+
+      progressApi.resumeReports();
+      expect(await inflight, isFalse);
+      expect(await successor, isTrue);
+      expect(progressApi.reports, [
+        (10, 100, false, 'token'),
+        (10, 300, true, 'token'),
+      ]);
+      expect(await outbox.getPending('http://a', 1), isEmpty);
+    });
+
+    test('ACK 后有新记录：旧 ACK 不清新内容，保留新位置与待发状态', () async {
+      await outbox.persist(ownerA, progressOf(10, 100, watched: true));
+      progressApi.pauseReports();
+      final inflight = outbox.flushEpisode(ownerA, 10);
+      await progressApi.reportStarted.future;
+      await outbox.persist(ownerA, progressOf(10, 200));
+      progressApi.resumeReports();
+      expect(await inflight, isTrue);
+
+      final snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.pending, isTrue);
+      expect(snap.local?.position, 200);
+      expect(snap.local?.watched, isTrue);
+      // 已发记录与新记录不匹配：不写确认缓存。
+      expect(rawStore('fan_web_resume_v1'), isEmpty);
+    });
+
+    test('A 正在发送时切到用户 8：不再发 A 的下一条，A 的记录保留', () async {
+      await outbox.persist(ownerA, progressOf(10, 100));
+      await outbox.persist(ownerA, progressOf(11, 200));
+      progressApi.pauseReports();
+      final sync = outbox.syncAll('http://a', 1, 'token');
+      await progressApi.reportStarted.future;
+      switchToUser8();
+      progressApi.resumeReports();
+      await sync;
+
+      expect(progressApi.reports.map((r) => r.$1), [10]);
+      final pending = rawStore('progress_outbox_v1');
+      expect(pending.keys, containsAll(['http://a|1|10', 'http://a|1|11']));
+      expect(rawStore('fan_web_resume_v1'), isEmpty);
+      // 旧身份的单集补报同样停止。
+      expect(await outbox.flushEpisode(ownerA, 11), isFalse);
+    });
+
+    test('出队前换服：已排队的单集补报不再发出', () async {
+      await outbox.persist(ownerA, progressOf(10, 100));
+      await outbox.persist(ownerA, progressOf(11, 200));
+      progressApi.pauseReports();
+      final first = outbox.flushEpisode(ownerA, 10);
+      await progressApi.reportStarted.future;
+      final second = outbox.flushEpisode(ownerA, 11);
+      apiClient.configure('http://b');
+      progressApi.resumeReports();
+      await Future.wait([first, second]);
+
+      expect(progressApi.reports.map((r) => r.$1), [10]);
+      expect(rawStore('progress_outbox_v1').keys, contains('http://a|1|11'));
+    });
+
+    test('syncAll 按 updatedAt 升序、同刻 episodeId 升序，发出前重读最新记录', () async {
+      await outbox.save(
+        const PendingProgress(
+          serverUrl: 'http://a',
+          userId: 1,
+          episodeId: 12,
+          position: 12,
+          watched: false,
+          updatedAt: '2026-01-01T00:01:00Z',
+        ),
+      );
+      await outbox.save(
+        const PendingProgress(
+          serverUrl: 'http://a',
+          userId: 1,
+          episodeId: 10,
+          position: 10,
+          watched: false,
+          updatedAt: '2026-01-01T00:01:00Z',
+        ),
+      );
+      await outbox.save(
+        const PendingProgress(
+          serverUrl: 'http://a',
+          userId: 1,
+          episodeId: 11,
+          position: 11,
+          watched: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        ),
+      );
+      progressApi.pauseReports();
+      final sync = outbox.syncAll('http://a', 1, 'token');
+      await progressApi.reportStarted.future;
+      // 第一条发送期间集 10 有新记录：轮到它时发送的是最新值。
+      await outbox.persist(ownerA, progressOf(10, 999));
+      progressApi.resumeReports();
+      await sync;
+
+      expect(progressApi.reports, [
+        (11, 11, false, 'token'),
+        (10, 999, false, 'token'),
+        (12, 12, false, 'token'),
+      ]);
+      expect(await outbox.getPending('http://a', 1), isEmpty);
+    });
+
+    test('syncAll 参数或 ApiClient 与当前会话不一致时不发送（不匹配反例）', () async {
+      await outbox.persist(ownerA, progressOf(10, 100));
+      await outbox.syncAll('http://a', 1, 'other-token');
+      await outbox.syncAll('http://a', 2, 'token');
+      await outbox.syncAll('http://b', 1, 'token');
+      expect(progressApi.reports, isEmpty);
+
+      apiClient.setToken('rotated');
+      await outbox.syncAll('http://a', 1, 'token');
+      expect(progressApi.reports, isEmpty);
+      expect(await outbox.getPending('http://a', 1), hasLength(1));
+    });
+
+    test('1002 精确删除对应记录与旧缓存并继续；2001 停止并保留剩余项', () async {
+      await outbox.persist(ownerA, progressOf(10, 100));
+      await outbox.flushEpisode(ownerA, 10);
+      expect(rawStore('fan_web_resume_v1').keys, ['http://a|1|10']);
+
+      await outbox.persist(ownerA, progressOf(10, 150));
+      await outbox.persist(ownerA, progressOf(11, 200));
+      await outbox.persist(ownerA, progressOf(12, 300));
+      progressApi.errorsByEpisode[10] = const ApiException(1002, '集数不存在');
+      progressApi.errorsByEpisode[12] = const ApiException(2001, '登录状态已失效');
+      await outbox.syncAll('http://a', 1, 'token');
+
+      expect(progressApi.reports.skip(1).map((r) => r.$1), [10, 11, 12]);
+      final snap10 = await outbox.snapshot(ownerA, 10);
+      expect(snap10.local, isNull);
+      expect(rawStore('fan_web_resume_v1').keys, ['http://a|1|11']);
+      expect(rawStore('progress_outbox_v1').keys, ['http://a|1|12']);
+    });
+
+    test('rememberWatched 只合并已看并保留断点，不创建 pending、不触发补报', () async {
+      await outbox.rememberWatched(ownerA, 10);
+      expect(await outbox.getPending('http://a', 1), isEmpty);
+      var snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.pending, isFalse);
+      expect(snap.local?.watched, isTrue);
+      expect(snap.local?.position, 0);
+      await outbox.syncAll('http://a', 1, 'token');
+      expect(progressApi.reports, isEmpty);
+
+      // 已有确认断点 300：标记已看后保留 300。
+      await outbox.persist(ownerA, progressOf(11, 300));
+      await outbox.flushEpisode(ownerA, 11);
+      await outbox.rememberWatched(ownerA, 11);
+      snap = await outbox.snapshot(ownerA, 11);
+      expect(snap.local?.position, 300);
+      expect(snap.local?.watched, isTrue);
+
+      // 已有待发记录：只合并 watched，位置与待发状态不变。
+      await outbox.persist(ownerA, progressOf(12, 40));
+      await outbox.rememberWatched(ownerA, 12);
+      snap = await outbox.snapshot(ownerA, 12);
+      expect(snap.pending, isTrue);
+      expect(snap.local?.position, 40);
+      expect(snap.local?.watched, isTrue);
+
+      // 会话失效：不改动本地。
+      switchToUser8();
+      await outbox.rememberWatched(ownerA, 13);
+      expect(
+        rawStore('fan_web_resume_v1').keys,
+        isNot(contains('http://a|1|13')),
+      );
+    });
+
+    test('snapshot 无历史返回 (null,false,0)；失效读取抛 StateError', () async {
+      final snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.local, isNull);
+      expect(snap.pending, isFalse);
+      expect(snap.revision, 0);
+
+      switchToUser8();
+      await expectLater(
+        outbox.snapshot(ownerA, 10),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('acceptRemote 存储链内 CAS：版本不同、有 pending、身份变化均 false', () async {
+      const remote = EpisodeProgress(
+        episodeId: 10,
+        position: 500,
+        watched: false,
+        updatedAt: '2026-01-01 00:00:00',
+      );
+      final first = await outbox.snapshot(ownerA, 10);
+      expect(await outbox.acceptRemote(ownerA, remote, first.revision), isTrue);
+      final afterAccept = await outbox.snapshot(ownerA, 10);
+      expect(afterAccept.pending, isFalse);
+      expect(afterAccept.local?.position, 500);
+      expect(afterAccept.local?.updatedAt, '2026-01-01T00:00:00.000Z');
+      expect(afterAccept.revision, greaterThan(first.revision));
+
+      // 读取后版本变化（本地有新写）：旧响应被拒绝。
+      expect(
+        await outbox.acceptRemote(ownerA, remote, first.revision),
+        isFalse,
+      );
+
+      // 远端 0 不清本地正断点，已看取并集。
+      const remoteZero = EpisodeProgress(
+        episodeId: 10,
+        position: 0,
+        watched: true,
+        updatedAt: '2026-01-02T00:00:00Z',
+      );
+      expect(
+        await outbox.acceptRemote(ownerA, remoteZero, afterAccept.revision),
+        isTrue,
+      );
+      final merged = await outbox.snapshot(ownerA, 10);
+      expect(merged.local?.position, 500);
+      expect(merged.local?.watched, isTrue);
+
+      // 有 pending：拒绝远端。
+      await outbox.persist(ownerA, progressOf(10, 600));
+      final withPending = await outbox.snapshot(ownerA, 10);
+      expect(
+        await outbox.acceptRemote(ownerA, remote, withPending.revision),
+        isFalse,
+      );
+      expect((await outbox.snapshot(ownerA, 10)).local?.position, 600);
+
+      // 身份变化：拒绝。
+      final other = await outbox.snapshot(ownerA, 20);
+      switchToUser8();
+      expect(
+        await outbox.acceptRemote(
+          ownerA,
+          const EpisodeProgress(
+            episodeId: 20,
+            position: 9,
+            watched: false,
+            updatedAt: '',
+          ),
+          other.revision,
+        ),
+        isFalse,
+      );
+      expect(
+        rawStore('fan_web_resume_v1').keys,
+        isNot(contains('http://a|1|20')),
+      );
+    });
+
+    test('确认缓存每用户每服最多 500 集，待发记录不因上限淘汰', () async {
+      final resume = <String, dynamic>{};
+      for (var id = 1; id <= 500; id++) {
+        final record = PendingProgress(
+          serverUrl: 'http://a',
+          userId: 1,
+          episodeId: id,
+          position: id,
+          watched: false,
+          updatedAt: DateTime.utc(
+            2026,
+            1,
+            1,
+          ).add(Duration(minutes: id)).toIso8601String(),
+        );
+        resume[record.identityKey] = record.toJson();
+      }
+      final otherUser = progressOf(1, 1, userId: 2);
+      resume[otherUser.identityKey] = otherUser.toJson();
+      await prefs.setString('fan_web_resume_v1', jsonEncode(resume));
+      // 很旧的待发记录。
+      await outbox.save(
+        const PendingProgress(
+          serverUrl: 'http://a',
+          userId: 1,
+          episodeId: 1,
+          position: 7,
+          watched: false,
+          updatedAt: '2000-01-01T00:00:00Z',
+        ),
+      );
+
+      await outbox.persist(ownerA, progressOf(900, 30));
+      await outbox.flushEpisode(ownerA, 900);
+
+      final cached = rawStore('fan_web_resume_v1');
+      final user1 = cached.keys.where((k) => k.startsWith('http://a|1|'));
+      expect(user1.length, 500);
+      expect(cached.keys, contains('http://a|1|900'));
+      expect(cached.keys, isNot(contains('http://a|1|1')));
+      expect(cached.keys, contains('http://a|2|1'));
+      expect(rawStore('progress_outbox_v1').keys, contains('http://a|1|1'));
+    });
+
+    test('clearForUser 同时清除该身份的确认缓存', () async {
+      await outbox.persist(ownerA, progressOf(10, 100));
+      await outbox.flushEpisode(ownerA, 10);
+      await outbox.persist(ownerA, progressOf(11, 100));
+      await outbox.clearForUser(1, 'http://a');
+      expect(rawStore('fan_web_resume_v1'), isEmpty);
+      expect(rawStore('progress_outbox_v1'), isEmpty);
+      final snap = await outbox.snapshot(ownerA, 10);
+      expect(snap.local, isNull);
+    });
+  });
+}
+
+AuthState _authFor(
+  String serverUrl,
+  int userId,
+  String token, {
+  int generation = 1,
+}) {
+  return AuthState.authenticated(
+    user: User(
+      id: userId,
+      username: 'user$userId',
+      isAdmin: false,
+      createdAt: '2026-01-01T00:00:00Z',
+    ),
+    token: token,
+    serverUrl: serverUrl,
+    generation: generation,
+  );
+}
+
+// 注入固定 AuthState，可在测试中切换身份；不跳过任何生产守卫。
+class _SwitchableAuthNotifier extends AuthNotifier {
+  _SwitchableAuthNotifier(this._initial);
+
+  final AuthState _initial;
+
+  @override
+  AuthState build() {
+    super.build();
+    return _initial;
+  }
+
+  void switchTo(AuthState next) => state = next;
+}
+
+enum _FailMode { returnFalse, throwError }
+
+// 指定键的 setString 返回 false 或抛错，模拟存储拒绝写入。
+class _FlakyPreferences implements SharedPreferences {
+  _FlakyPreferences(
+    this._inner, {
+    required this.failingKey,
+    required this.mode,
+  });
+
+  final SharedPreferences _inner;
+  final String failingKey;
+  final _FailMode mode;
+
+  @override
+  String? getString(String key) => _inner.getString(key);
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (key == failingKey) {
+      if (mode == _FailMode.throwError) {
+        throw Exception('磁盘已满');
+      }
+      return false;
+    }
+    return _inner.setString(key, value);
+  }
+
+  @override
+  Future<bool> remove(String key) => _inner.remove(key);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _RecordingProgressApi extends ProgressApi {
   _RecordingProgressApi(super.client);
 
   final List<int> reportedEpisodeIds = [];
+
+  /// 每次上报的 (episodeId, position, watched, token)。
+  final List<(int, int, bool, String?)> reports = [];
   int activeReports = 0;
   int maxConcurrentReports = 0;
   Completer<void> reportStarted = Completer<void>();
@@ -477,6 +1105,7 @@ class _RecordingProgressApi extends ProgressApi {
     String? token,
   }) async {
     reportedEpisodeIds.add(episodeId);
+    reports.add((episodeId, position, watched, token));
     activeReports++;
     if (activeReports > maxConcurrentReports) {
       maxConcurrentReports = activeReports;
