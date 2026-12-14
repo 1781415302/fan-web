@@ -423,10 +423,13 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 
 	if key.bangumiID <= 0 {
 		// 番剧无 Bangumi 映射：按旧规则条件删除（映射仍为空才删，不调任何上游接口）。
-		if _, err := database.AckSyncTasks(key.userID, token, group.tasks); err != nil {
+		deleted, err := database.AckSyncTasks(key.userID, token, group.tasks)
+		if err != nil {
 			log.Printf("[BangumiSync] 清除无映射任务失败: %v", err)
 			s.failGroup(round, key, token, groupMax)
+			return
 		}
+		s.handleAckShortfall(round, state, key, group.tasks, deleted)
 		return
 	}
 
@@ -465,9 +468,14 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 	}
 	if len(unmatched) > 0 {
 		// 确认无对应章节：条件删除（绑定、队列行与映射均未变才删）。
-		if _, err := database.AckSyncTasks(key.userID, token, unmatched); err != nil {
+		deleted, err := database.AckSyncTasks(key.userID, token, unmatched)
+		if err != nil {
 			log.Printf("[BangumiSync] 清除无对应章节任务失败: %v", err)
 			s.failGroup(round, key, token, groupMax)
+			return
+		}
+		// 章节查询在途期间解绑/换绑、删行或重绑会导致少删，复核剩余任务。
+		if s.handleAckShortfall(round, state, key, unmatched, deleted) {
 			return
 		}
 	}
@@ -524,9 +532,14 @@ func (s *BangumiSync) drainGroup(round *fwgRound, state *fwgUserState, group *fw
 			s.handleGroupError(round, state, key, err, groupMax)
 			return
 		}
-		if _, err := database.AckSyncTasks(key.userID, token, live); err != nil {
+		deleted, err := database.AckSyncTasks(key.userID, token, live)
+		if err != nil {
 			log.Printf("[BangumiSync] 确认同步任务失败: %v", err)
 			s.failGroup(round, key, token, groupMax)
+			return
+		}
+		// PATCH 在途期间解绑/换绑、删行或重绑会导致少删，复核剩余任务。
+		if s.handleAckShortfall(round, state, key, live, deleted) {
 			return
 		}
 	}
@@ -604,6 +617,17 @@ func (s *BangumiSync) handleStaleTasks(round *fwgRound, state *fwgUserState, key
 		round.resync = true
 	}
 	return false
+}
+
+// handleAckShortfall 条件 ACK 实际删除数少于预期时（上游请求在途期间解绑/换绑、删行或映射变化），
+// 复核未删除的任务并按 handleStaleTasks 分类：绑定已变停止该用户（返回 true）；行已删除静默丢弃；
+// 行仍在、绑定未变但映射已变则轮末唤醒下一轮（每轮至多一次）。
+func (s *BangumiSync) handleAckShortfall(round *fwgRound, state *fwgUserState, key fwgGroupKey, acked []database.SyncTask, deleted int) bool {
+	if deleted >= len(acked) {
+		return false
+	}
+	// 已删除的行不在队列中，ExistingSyncTasks 只会返回未删除的剩余行。
+	return s.handleStaleTasks(round, state, key, acked, nil)
 }
 
 // syncTaskGuard 出站多请求函数（剧集分页、收藏 GET→POST）每次实际发请求前复核：
