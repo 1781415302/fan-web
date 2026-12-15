@@ -24,6 +24,8 @@ import 'package:fan_web/providers/download_provider.dart';
 import 'package:fan_web/models/playback_interaction.dart' as model;
 import 'package:fan_web/providers/player_provider.dart';
 import 'package:fan_web/screens/player_screen.dart';
+import 'package:fan_web/services/progress_outbox.dart'
+    show progressOutboxProvider;
 import 'package:fan_web/widgets/player_gesture_surface.dart';
 
 import 'library_test_fakes.dart';
@@ -256,6 +258,7 @@ void main() {
   _r22hTests();
   _r22iTests();
   _r22jTests();
+  _r22lTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -5189,5 +5192,71 @@ void _r22jTests() {
       expect(tester.takeException(), isNull);
       await harness.unmount();
     });
+  });
+}
+
+void _r22lTests() {
+  group('R22L-P2_1 合并远端首次原位替换瞬时失败重试一次', () {
+    testWidgets(
+      'R22L-P2_1 播放器：旧会话补写 203 上报失败、新查询返回 720 时首次原位替换失败一次：重试后同步不回退到 203',
+      (tester) async {
+        final progress = _ScriptedProgressApi()
+          ..progressGate = Completer<void>();
+        final natives = _Natives(
+          animeApi: _pickerAnimeApi(),
+          progressApi: progress,
+          downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+          initialPrefs: {
+            'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+          },
+          gatePrefs: true,
+        );
+        final harness = await _mountWatchRoute(
+          tester,
+          natives: natives,
+          expectPlaying: false,
+        );
+        final player = natives.players.single;
+        await _elapse(tester, const Duration(milliseconds: 900));
+        expect(player.opened.single.start, const Duration(seconds: 200));
+        player.durationController.add(const Duration(minutes: 24));
+        player.setPosition(const Duration(seconds: 200));
+        await _settleIo(tester);
+        final firstGate = progress.progressGate!;
+        player.setPosition(const Duration(seconds: 203));
+        await _settleIo(tester, 2);
+        await tester.tap(find.byTooltip('退出播放器'));
+        await _settleIo(tester, 60);
+        expect(find.byType(PlayerScreen), findsNothing);
+        final (_, secondGate) = await _r22cReopen(tester, harness, progress);
+
+        // 旧请求失败：暂存 203 补写为 pending，首次上报离线失败。
+        progress.autoReportError = _offline('progress/100');
+        _r22eRelease(progress, firstGate, null);
+        await _settleIo(tester, 30);
+        expect(_outboxRecords(natives).single['position'], 203);
+
+        // 新查询返回 720：合并时首次原位替换写入瞬时失败一次。
+        final gated = natives.gatedPrefs!;
+        gated.failNextSet = true;
+        _r22eRelease(progress, secondGate, 720);
+        await _settleIo(tester, 30);
+        expect(gated.failNextSet, isFalse);
+        expect(_resumeRecords(natives).single['position'], 720);
+
+        // 网络恢复后同步：不得以 203 回退服务端。
+        progress.autoReportError = null;
+        progress.reports.clear();
+        await harness.container
+            .read(progressOutboxProvider)
+            .syncAll('http://127.0.0.1:8080', 2, 'tok');
+        await _settleIo(tester, 10);
+        expect(_r22cReportedPositions(progress).where((p) => p < 720), isEmpty);
+        expect(_resumeRecords(natives).single['position'], 720);
+        expect(_outboxRecords(natives), isEmpty);
+        expect(tester.takeException(), isNull);
+        await harness.unmount();
+      },
+    );
   });
 }

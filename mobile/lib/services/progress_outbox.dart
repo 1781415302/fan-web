@@ -447,7 +447,8 @@ class ProgressOutbox {
         return false;
       }
       final key = _keyOf(owner, progress.episodeId);
-      final changed = (_revisions[key] ?? 0) != revision;
+      final startRevision = _revisions[key] ?? 0;
+      final changed = startRevision != revision;
       if (changed &&
           !(tolerateOlderWrites &&
               requestOrder != null &&
@@ -514,7 +515,7 @@ class ProgressOutbox {
         if (repend || (droppedPending && position > 0)) {
           // 以本查询次序原位替换 pending（单次写入，不先删后建）。需补报时由调用方随后触发的
           // 补报重新上报远端位置与已看；无需补报时它只是待清除的合并值，清除失败时重发无害。
-          pending[key] = PendingProgress(
+          final replaced = PendingProgress(
             serverUrl: owner.serverUrl,
             userId: owner.userId,
             episodeId: progress.episodeId,
@@ -522,7 +523,29 @@ class ProgressOutbox {
             watched: watched,
             updatedAt: _nextTimestamp([resumeRecord.updatedAt]),
           );
-          await _writeStore(_storageKey, pending);
+          pending[key] = replaced;
+          try {
+            await _writeStore(_storageKey, pending);
+          } on StateError {
+            // 单次瞬时存储故障（R22L-P2_1）：重新确认会话归属、本集版本未变且待替换的仍是
+            // 本次读到的记录后，只重试一次；不满足或再次失败按原规则放弃（返回 false）。
+            final again = _owns(owner) ? _readStore(_storageKey) : null;
+            final unchanged =
+                again != null &&
+                (_revisions[key] ?? 0) == startRevision &&
+                (dropped == null
+                    ? !again.containsKey(key)
+                    : (again[key] != null &&
+                          _sameContent(again[key]!, dropped)));
+            if (!unchanged) {
+              rethrow;
+            }
+            again[key] = replaced;
+            await _writeStore(_storageKey, again);
+            pending
+              ..clear()
+              ..addAll(again);
+          }
           _pendingOrders[key] = requestOrder!;
           _touch(key, order: requestOrder);
         }
