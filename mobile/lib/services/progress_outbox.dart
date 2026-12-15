@@ -131,9 +131,10 @@ class ProgressOutbox {
   ///
   /// 播放器自动保存（R22F-P1_1，最终写入裁决）：传入本会话写入者标识 [writer] 与起点版本
   /// [autoBase]（会话确定起播位置时、或其后最近一次主动 seek 成功时的版本）。同一存储操作内
-  /// 重读有效断点（pending 优先，否则确认缓存）：非已看的自动写低于该断点、且该断点由其他
-  /// 来源（其他会话的写入或远端结果）在 [autoBase] 之后产生时拒绝写入，返回 true（无需写入，
-  /// 不落盘、补报无新记录可发）。本会话自己的写入与 [autoBase] 之前已存在的断点不阻止写入。
+  /// 重读有效断点（pending 优先，否则确认缓存）：自动写低于该断点、且该断点由其他
+  /// 来源（其他会话的写入或远端结果）在 [autoBase] 之后产生时不回退位置：非已看写入拒绝，
+  /// 返回 true（无需写入，不落盘、补报无新记录可发）；携带 watched=true 的写入保留领先位置、
+  /// 只合并已看后落盘补报（R22G-P2_1）。本会话自己的写入与 [autoBase] 之前已存在的断点不阻止写入。
   /// [seekOrder]：本会话最近一次主动 seek 成功时经 [reserveWriteOrder] 取得的次序；发起次序
   /// 早于它的来源（如 seek 前已发出、seek 后才迟到的远端查询）不阻止写入，用户回看优先。
   Future<bool> persist(
@@ -230,14 +231,20 @@ class ProgressOutbox {
       final pending = _readStore(_storageKey);
       final existing = pending[key];
       final confirmed = _readResumeOrNull()?[key];
+      // 位置裁决与已看合并分离（R22G-P2_1）：受保护的领先断点只阻止位置回退；
+      // 携带 watched=true 的写入（如自动达到 90%）保留领先位置，仅合并已看。
+      int? keptPosition;
       if (sinceRevision != null && (_revisions[key] ?? 0) != sinceRevision) {
         final effective = existing?.position ?? confirmed?.position;
         if (effective != null && effective > record.position) {
           // 快照后其他来源写入的领先断点：暂存不得回退它。
-          return false;
+          if (!record.watched) {
+            return false;
+          }
+          keptPosition = effective;
         }
       }
-      if (autoBase != null && !record.watched) {
+      if (autoBase != null) {
         final effective = existing?.position ?? confirmed?.position;
         final source = _positionSources[key];
         if (effective != null &&
@@ -247,12 +254,17 @@ class ProgressOutbox {
             source.revision > autoBase &&
             (seekOrder == null || source.order > seekOrder)) {
           // 起点之后其他来源产生的领先断点：自动播放进度不得回退它（主动 seek 会推进起点）。
-          return true;
+          if (!record.watched) {
+            return true;
+          }
+          keptPosition = effective;
         }
       }
-      final position = record.position > 0
-          ? record.position
-          : _firstPositive([existing?.position, confirmed?.position]);
+      final position =
+          keptPosition ??
+          (record.position > 0
+              ? record.position
+              : _firstPositive([existing?.position, confirmed?.position]));
       final watched =
           record.watched ||
           (existing?.watched ?? false) ||
@@ -282,7 +294,10 @@ class ProgressOutbox {
       }
       await _writeStore(_storageKey, pending);
       _touch(key, order: order);
-      _markSource(key, writer, order);
+      // 保留的领先位置仍归原来源：仅合并已看不改变位置出处。
+      if (keptPosition == null) {
+        _markSource(key, writer, order);
+      }
       _pendingOrders[key] = order;
       _persistedOrders[key] = order > newest ? order : newest;
       return true;

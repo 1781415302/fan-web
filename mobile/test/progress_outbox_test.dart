@@ -945,6 +945,64 @@ void main() {
       );
     });
 
+    test(
+      'R22G-P2_1 暂存补写快照后缓存已领先 1400：watched=true 的 1296 只合并已看、保留 1400',
+      () async {
+        final snap = await outbox.snapshot(ownerA, 30);
+        final order = outbox.reserveWriteOrder();
+        const remote = EpisodeProgress(
+          episodeId: 30,
+          position: 1400,
+          watched: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        );
+        expect(
+          await outbox.acceptRemote(ownerA, remote, snap.revision),
+          isTrue,
+        );
+        expect(
+          await outbox.persistIfNoNewer(
+            ownerA,
+            progressOf(30, 1296, watched: true),
+            order,
+            sinceRevision: snap.revision,
+            writer: 2,
+          ),
+          isTrue,
+        );
+        final after = await outbox.snapshot(ownerA, 30);
+        expect(after.pending, isTrue);
+        expect(after.local?.position, 1400);
+        expect(after.local?.watched, isTrue);
+      },
+    );
+
+    test('R22G-P2_1 暂存补写快照后缓存已领先 1400：非已看的 1295 仍放弃', () async {
+      final snap = await outbox.snapshot(ownerA, 31);
+      final order = outbox.reserveWriteOrder();
+      const remote = EpisodeProgress(
+        episodeId: 31,
+        position: 1400,
+        watched: false,
+        updatedAt: '2026-01-01T00:00:00Z',
+      );
+      expect(await outbox.acceptRemote(ownerA, remote, snap.revision), isTrue);
+      expect(
+        await outbox.persistIfNoNewer(
+          ownerA,
+          progressOf(31, 1295),
+          order,
+          sinceRevision: snap.revision,
+          writer: 2,
+        ),
+        isFalse,
+      );
+      final after = await outbox.snapshot(ownerA, 31);
+      expect(after.pending, isFalse);
+      expect(after.local?.position, 1400);
+      expect(after.local?.watched, isFalse);
+    });
+
     test('确认缓存每用户每服最多 500 集，待发记录不因上限淘汰', () async {
       final resume = <String, dynamic>{};
       for (var id = 1; id <= 500; id++) {
