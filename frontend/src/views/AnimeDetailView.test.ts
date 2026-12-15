@@ -196,7 +196,7 @@ describe('FWE missing episode cleanup', () => {
     const wrapper = mountDetail(true)
     await flushPromises()
     await openPreview(wrapper)
-    expect(previewMissing).toHaveBeenCalledWith(1)
+    expect(previewMissing).toHaveBeenCalledWith(1, 'tok')
     const rows = wrapper.findAll('.cleanup-table tbody tr')
     expect(rows).toHaveLength(1)
     expect(rows[0].text()).toContain('第 3 话')
@@ -245,7 +245,7 @@ describe('FWE missing episode cleanup', () => {
     await findButton(wrapper, '确认清理')!.trigger('click')
     await flushPromises()
     expect(deleteMissing).toHaveBeenCalledTimes(1)
-    expect(deleteMissing).toHaveBeenCalledWith(1, 'rev-a', [30])
+    expect(deleteMissing).toHaveBeenCalledWith(1, 'rev-a', [30], 'tok')
     expect(asMock(getAnime).mock.calls.length).toBe(getAnimeCalls + 1)
     expect(listEpisodes).toHaveBeenCalledTimes(2)
     expect(getAnimeProgress).toHaveBeenCalledTimes(2)
@@ -276,7 +276,7 @@ describe('FWE missing episode cleanup', () => {
     asMock(deleteMissing).mockResolvedValue({ deleted: 1 })
     await findButton(wrapper, '确认清理')!.trigger('click')
     await flushPromises()
-    expect(deleteMissing).toHaveBeenLastCalledWith(1, 'rev-b', [30])
+    expect(deleteMissing).toHaveBeenLastCalledWith(1, 'rev-b', [30], 'tok')
     wrapper.unmount()
   })
 
@@ -352,7 +352,7 @@ describe('FWE missing episode cleanup', () => {
     const latePreview = deferred<MissingPreview>()
     asMock(previewMissing).mockReturnValue(latePreview.promise)
     await findButton(wrapper, '清理失效剧集')!.trigger('click')
-    expect(previewMissing).toHaveBeenLastCalledWith(2)
+    expect(previewMissing).toHaveBeenLastCalledWith(2, 'tok')
     routeHolder.route!.params.id = '1'
     latePreview.resolve({ ...ep3Preview, anime_id: 2 })
     await flushPromises()
@@ -647,7 +647,7 @@ describe('R22B-P1_2 detail load requests are sequenced and bound to the route an
     asMock(getAnime).mockImplementation((id: number) => (id === 1 ? lateA.promise : Promise.resolve(animeOf(id))))
     await findButton(wrapper, '确认清理')!.trigger('click')
     await flushPromises()
-    expect(deleteMissing).toHaveBeenCalledWith(1, 'rev-a', [30])
+    expect(deleteMissing).toHaveBeenCalledWith(1, 'rev-a', [30], 'tok')
 
     routeHolder.route!.params.id = '2'
     await flushPromises()

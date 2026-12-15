@@ -184,4 +184,60 @@ describe('R22H-P2_2 missing-episode cleanup requests are bound to the session th
     findSent('/admin/animes/1/missing')!.respond(ok(preview))
     await p
   })
+
+  describe('R22I-P3_1 the detail page passes its recorded session token instead of letting the API re-read storage', () => {
+    // 模拟评审的做法：localStorage 的 token 读取前 n 次返回 A，之后返回 B（两次读取之间凭据变化）。
+    function switchToBAfterReads(n: number) {
+      const realGetItem = Storage.prototype.getItem
+      let reads = 0
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+        if (key !== TOKEN_STORAGE_KEY) return realGetItem.call(this, key)
+        reads += 1
+        return reads <= n ? 'fixture-A' : 'fixture-B'
+      })
+    }
+
+    it('R22I-P3_1 reviewer repro (preview): the token changes right after the page records it — the preview still carries A', async () => {
+      const wrapper = mountAsA()
+      await flushPromises()
+      // 页面记录会话 token 读 1 次。
+      switchToBAfterReads(1)
+      clickSync(wrapper, '清理失效剧集')
+      await flushPromises()
+      const request = findSent('/admin/animes/1/missing')!
+      expect(request.authorization).toBe('Bearer fixture-A')
+      request.respond(ok(preview))
+      await flushPromises()
+      wrapper.unmount()
+    })
+
+    it('R22I-P3_1 reviewer repro (cleanup): the token changes right after the page re-checks it before sending — the cleanup still carries A', async () => {
+      const wrapper = mountAsA()
+      await flushPromises()
+      await previewAsA(wrapper)
+      // 确认前复核 1 次 + 发送前紧邻复核 1 次。
+      switchToBAfterReads(2)
+      clickSync(wrapper, '确认清理')
+      await flushPromises()
+      const request = findSent('/admin/animes/1/missing/cleanup')!
+      expect(request).toBeDefined()
+      expect(request.authorization).toBe('Bearer fixture-A')
+      request.respond(ok({ deleted: 1 }))
+      await flushPromises()
+      wrapper.unmount()
+    })
+
+    it('R22I-P3_1 guard: a page that recorded no session token sends the preview without Authorization', async () => {
+      const wrapper = mountAsA()
+      await flushPromises()
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY)
+      clickSync(wrapper, '清理失效剧集')
+      await flushPromises()
+      const request = findSent('/admin/animes/1/missing')!
+      expect(request.authorization).toBeUndefined()
+      request.respond(ok(preview))
+      await flushPromises()
+      wrapper.unmount()
+    })
+  })
 })

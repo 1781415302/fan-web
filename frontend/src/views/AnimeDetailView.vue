@@ -366,7 +366,8 @@ async function handlePreviewMissing() {
   previewSessionToken = sessionToken
   previewingMissing.value = true
   try {
-    const preview = await previewMissing(id)
+    // 显式传入本页记录的会话 token（为 null 时也原样传入，不让 API 默认参数再读一次存储）。
+    const preview = await previewMissing(id, sessionToken)
     if (generation !== cleanupGeneration) return
     if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
     missingPreview.value = preview
@@ -400,10 +401,12 @@ async function handleDeleteMissing() {
   cleanupMessage.value = ''
   try {
     // 携带预览快照与预览中的全部剧集 ID，由服务端复核后整批删除。
+    // 显式传入发送前刚复核过的预览会话 token，不再由 API 默认参数重复读取存储。
     const result = await deleteMissing(
       id,
       preview.revision,
       preview.items.map((item) => item.episode_id),
+      sessionToken,
     )
     if (generation !== cleanupGeneration) return
     if (!isPreviewSessionCurrent(sessionToken)) return dropPreviewForSessionChange()
