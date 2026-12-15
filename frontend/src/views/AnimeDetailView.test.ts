@@ -1277,3 +1277,223 @@ describe('R22E-P2_1 saves of the same anime are serialized: no second save while
     wrapper.unmount()
   })
 })
+
+describe('R22F-P2_1 a reopened edit form merges the earlier successful save into the fields the user has not changed', () => {
+  function animeOf(id: number) {
+    return {
+      id,
+      title: `Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 9500 + id,
+      cover: '',
+      summary: 'summary',
+      ep_count: 4,
+      file_path: `dir${id}`,
+      created_at: '',
+    }
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    routeHolder.route!.params.id = '1'
+    asMock(getAnime).mockImplementation(async (id: number) => animeOf(id))
+    asMock(listEpisodes).mockResolvedValue([ep3, ep4])
+    asMock(getAnimeProgress).mockResolvedValue([])
+    asMock(updateAnime).mockResolvedValue(undefined)
+  })
+
+  afterEach(async () => {
+    await drainPendingSaves()
+    vi.restoreAllMocks()
+  })
+
+  function field(wrapper: ReturnType<typeof mount>, id: string) {
+    return (wrapper.find(id).element as HTMLInputElement).value
+  }
+
+  function submitDisabled(wrapper: ReturnType<typeof mount>) {
+    return (wrapper.find('form.edit-form button[type="submit"]').element as HTMLButtonElement).disabled
+  }
+
+  // 第一次保存：按 edits 修改并提交，请求挂起；随后取消编辑。
+  async function firstSaveThenCancel(wrapper: ReturnType<typeof mount>, edits: Record<string, string | number>) {
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    for (const [selector, value] of Object.entries(edits)) await wrapper.find(selector).setValue(value)
+    await wrapper.find('form.edit-form').trigger('submit')
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+    await findButton(wrapper, '取消编辑')!.trigger('click')
+  }
+
+  it('R22F-P2_1 reviewer repro: title saved first, only summary edited in the reopened form → final payload keeps the first title', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountDetail(true)
+    await firstSaveThenCancel(wrapper, { '#edit-title': 'first edit' })
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    expect(field(wrapper, '#edit-title')).toBe('Anime 1')
+    await wrapper.find('#edit-summary').setValue('second summary')
+
+    pendingFirst.resolve()
+    await flushPromises()
+    expect(field(wrapper, '#edit-title')).toBe('first edit')
+    expect(field(wrapper, '#edit-summary')).toBe('second summary')
+    // 合并后不自动提交。
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+    expect(submitDisabled(wrapper)).toBe(false)
+
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenCalledTimes(2)
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'first edit', summary: 'second summary' }))
+    wrapper.unmount()
+  })
+
+  it('R22F-P2_1 when both sessions edit the same field, the reopened form keeps the user input', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountDetail(true)
+    await firstSaveThenCancel(wrapper, { '#edit-title': 'first edit', '#edit-summary': 'first summary' })
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('second title')
+    pendingFirst.resolve()
+    await flushPromises()
+    expect(field(wrapper, '#edit-title')).toBe('second title')
+    expect(field(wrapper, '#edit-summary')).toBe('first summary')
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'second title', summary: 'first summary' }))
+    wrapper.unmount()
+  })
+
+  it('R22F-P2_1 all untouched fields (title_cn, episode count, directory) are merged, edited ones kept', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountDetail(true)
+    await firstSaveThenCancel(wrapper, { '#edit-title-cn': '中文名', '#edit-ep-count': 12, '#edit-file-path': 'dir9' })
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-summary').setValue('second summary')
+    pendingFirst.resolve()
+    await flushPromises()
+    expect(field(wrapper, '#edit-title-cn')).toBe('中文名')
+    expect(field(wrapper, '#edit-ep-count')).toBe('12')
+    expect(field(wrapper, '#edit-file-path')).toBe('dir9')
+    expect(field(wrapper, '#edit-summary')).toBe('second summary')
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenLastCalledWith(1, {
+      title: 'Anime 1',
+      title_cn: '中文名',
+      summary: 'second summary',
+      ep_count: 12,
+      file_path: 'dir9',
+    })
+    wrapper.unmount()
+  })
+
+  it('R22F-P2_1 a failed first save merges nothing: the reopened form keeps the pre-save values', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountDetail(true)
+    await firstSaveThenCancel(wrapper, { '#edit-title': 'first edit' })
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-summary').setValue('second summary')
+    pendingFirst.reject(new ApiError(9999, '第一次保存失败'))
+    await flushPromises()
+    expect(field(wrapper, '#edit-title')).toBe('Anime 1')
+    expect(field(wrapper, '#edit-summary')).toBe('second summary')
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'Anime 1', summary: 'second summary' }))
+    wrapper.unmount()
+  })
+
+  it('R22F-P2_1 after the merge, cancelling and reopening again starts from the saved data, not the stale page data', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountDetail(true)
+    await firstSaveThenCancel(wrapper, { '#edit-title': 'first edit' })
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    pendingFirst.resolve()
+    await flushPromises()
+    await findButton(wrapper, '取消编辑')!.trigger('click')
+    expect(wrapper.find('#detail-title').text()).toBe('first edit')
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    expect(field(wrapper, '#edit-title')).toBe('first edit')
+    await wrapper.find('#edit-summary').setValue('second summary')
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'first edit', summary: 'second summary' }))
+    wrapper.unmount()
+  })
+
+  it('R22F-P2_1 the merge also reaches a form reopened after unmount/remount of the same anime page', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const first = mountDetail(true)
+    await flushPromises()
+    await findButton(first, '编辑信息')!.trigger('click')
+    await first.find('#edit-title').setValue('first edit')
+    await first.find('form.edit-form').trigger('submit')
+    first.unmount()
+
+    const second = mountDetail(true)
+    await flushPromises()
+    await findButton(second, '编辑信息')!.trigger('click')
+    await second.find('#edit-summary').setValue('second summary')
+    expect(submitDisabled(second)).toBe(true)
+    pendingFirst.resolve()
+    await flushPromises()
+    expect(field(second, '#edit-title')).toBe('first edit')
+    expect(field(second, '#edit-summary')).toBe('second summary')
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+    await second.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'first edit', summary: 'second summary' }))
+    second.unmount()
+  })
+
+  it('R22F-P2_1 the merge also reaches a form reopened after switching A→B→A', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('first edit')
+    await wrapper.find('form.edit-form').trigger('submit')
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    routeHolder.route!.params.id = '1'
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-summary').setValue('second summary')
+    pendingFirst.resolve()
+    await flushPromises()
+    expect(field(wrapper, '#edit-title')).toBe('first edit')
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenLastCalledWith(1, expect.objectContaining({ title: 'first edit', summary: 'second summary' }))
+    wrapper.unmount()
+  })
+
+  it('R22F-P2_1 a save of another anime is not merged into the open form', async () => {
+    const pendingA = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingA.promise)
+    const wrapper = mountDetail(true)
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('A edited')
+    await wrapper.find('form.edit-form').trigger('submit')
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    pendingA.resolve()
+    await flushPromises()
+    expect(field(wrapper, '#edit-title')).toBe('Anime 2')
+    expect(wrapper.find('#detail-title').text()).toBe('Anime 2')
+    wrapper.unmount()
+  })
+})

@@ -4,6 +4,13 @@ import { reactive as moduleReactive } from 'vue'
 // 同一番剧在途的保存请求（模块级）：写锁只在请求真正结束时解除，取消/重开表单、切换番剧、
 // 详情页卸载再进入都不会解除，保证同一番剧的保存串行，后提交的修改不会被先发出的旧请求覆盖。
 const savingAnimeIds = moduleReactive(new Set<number>())
+
+type EditFields = { title: string; title_cn: string; summary: string; ep_count: number; file_path: string }
+const EDIT_FIELDS = ['title', 'title_cn', 'summary', 'ep_count', 'file_path'] as const
+
+// 保存成功的广播（模块级）：发出请求的页面实例即使已切走或卸载，同一番剧当前打开的其他编辑表单
+// 也能收到本次已写入服务器的字段，合并到用户尚未修改的字段上，避免下一次保存用过期值覆盖。
+const animeSavedListeners = new Set<(id: number, saved: EditFields) => void>()
 </script>
 
 <script setup lang="ts">
@@ -72,6 +79,9 @@ let routeSeq = 0
 // 编辑会话序号：打开、取消、重置编辑表单都会递增。保存只在发起时的编辑会话仍是当前会话时才关闭表单、
 // 复位保存中状态；同一番剧取消后重新打开的新表单不受旧保存请求影响。
 let editSession = 0
+// 本编辑会话的字段基线（打开表单时的值，收到同番剧保存成功后更新为已保存的值）；
+// 与基线不同的字段即用户在本会话实际修改过的字段。
+let editBaseline: EditFields | null = null
 // 组件已卸载（如进入同一番剧的播放页）：所有在途操作作废，不得再跳转、刷新或发起后续请求。
 let unmounted = false
 // ep_count 允许为 ''：v-model.number 对清空后的输入返回空字符串（并非 0），
@@ -101,6 +111,7 @@ function resetEditForm() {
   editSession += 1
   showEdit.value = false
   editAnimeId = null
+  editBaseline = null
   editForm.title = ''
   editForm.title_cn = ''
   editForm.summary = ''
@@ -164,8 +175,31 @@ function openEdit() {
   editForm.summary = anime.value.summary
   editForm.ep_count = anime.value.ep_count
   editForm.file_path = anime.value.file_path
+  editBaseline = {
+    title: anime.value.title,
+    title_cn: anime.value.title_cn,
+    summary: anime.value.summary,
+    ep_count: anime.value.ep_count,
+    file_path: anime.value.file_path,
+  }
   showEdit.value = true
 }
+
+function mergeSavedField<K extends keyof EditFields>(key: K, baseline: EditFields, saved: EditFields) {
+  if (editForm[key] === baseline[key]) editForm[key] = saved[key]
+}
+
+// 同一番剧有保存成功：页面展示数据更新为已保存的值；打开中的编辑表单只覆盖用户未修改的字段，
+// 用户正在输入的字段保持不变，且不自动提交。
+function handleAnimeSaved(id: number, saved: EditFields) {
+  if (unmounted) return
+  if (anime.value && anime.value.id === id) anime.value = { ...anime.value, ...saved }
+  if (!showEdit.value || editAnimeId !== id || !editBaseline) return
+  const baseline = editBaseline
+  for (const key of EDIT_FIELDS) mergeSavedField(key, baseline, saved)
+  editBaseline = { ...saved }
+}
+animeSavedListeners.add(handleAnimeSaved)
 
 async function saveEdit() {
   if (!ensureDisplayedAnimeIsRoute()) return
@@ -184,11 +218,16 @@ async function saveEdit() {
   error.value = ''
   // ep_count 允许为 '' 或小数输入，提交前统一归一化为非负整数（后端字段为 int）。
   const epCount = Math.max(0, Math.floor(Number(editForm.ep_count) || 0))
+  const payload: EditFields = {
+    title: editForm.title,
+    title_cn: editForm.title_cn,
+    summary: editForm.summary,
+    ep_count: epCount,
+    file_path: editForm.file_path,
+  }
   try {
-    await updateAnime(id, {
-      ...editForm,
-      ep_count: epCount,
-    })
+    await updateAnime(id, payload)
+    for (const listener of animeSavedListeners) listener(id, payload)
     if (!isOpOwned(seq, id)) return
     if (session === editSession) {
       showEdit.value = false
@@ -454,6 +493,7 @@ watch([() => authStore.token, () => authStore.user?.id], () => invalidateMissing
 // 跨标签页会话变化只体现在 localStorage，经 storage 事件感知。
 onMounted(() => window.addEventListener('storage', handleStorage))
 onBeforeUnmount(() => {
+  animeSavedListeners.delete(handleAnimeSaved)
   window.removeEventListener('storage', handleStorage)
   // 卸载时统一作废在途的加载、保存、删除与清理操作（含同一番剧 ID 下离开详情页的情况）。
   unmounted = true
