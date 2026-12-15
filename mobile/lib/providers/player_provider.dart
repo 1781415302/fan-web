@@ -747,13 +747,21 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _remoteResumeInFlight = false;
     final held = _heldProgress;
     _heldProgress = null;
-    if (held == null ||
-        (remotePosition != null && held.record.position <= remotePosition)) {
+    if (held == null) {
       return;
+    }
+    var record = held.record;
+    if (remotePosition != null && record.position <= remotePosition) {
+      if (!record.watched) {
+        return;
+      }
+      // 位置保护与已看合并分离（R22H-P2_1）：远端领先时暂存位置作废，已看仍合并补报；
+      // position=0 哨兵由发件箱保留已有断点。
+      record = _watchedOnly(record);
     }
     final persisted = held.outbox.persistIfNoNewer(
       held.stamp,
-      held.record,
+      record,
       held.order,
       sinceRevision: revision,
       writer: _writerToken,
@@ -1745,13 +1753,21 @@ class PlayerNotifier extends Notifier<PlayerState> {
     if (_disposed) {
       return Future<bool>.value(true);
     }
-    // 恢复失败回退从头播：追上原断点或主动 seek 成功前不写（自然完成仍可上报已看）。
-    if (_autoWriteBlockedUntil != null && !forceWatched) {
-      return Future<bool>.value(true);
-    }
-    // 迟到远端断点领先当前位置：达到它或主动 seek 成功前不写（自然完成仍可上报已看）。
-    if (_lateRemoteFloor != null && !forceWatched) {
-      return Future<bool>.value(true);
+    // 恢复失败回退从头播：追上原断点或主动 seek 成功前不写位置（自然完成仍可上报已看）。
+    // 迟到远端断点领先当前位置：达到它或主动 seek 成功前同样不写位置。
+    // 位置保护与已看合并分离（R22H-P2_1）：受保护期间自动达到已看阈值时只合并已看并补报，
+    // 保留领先断点（position=0 哨兵），未达阈值不写。
+    if ((_autoWriteBlockedUntil != null || _lateRemoteFloor != null) &&
+        !forceWatched) {
+      if (!_isWatched(state.position)) {
+        return Future<bool>.value(true);
+      }
+      return _persistProgress(
+        position: state.position,
+        watched: true,
+        watchedOnly: true,
+        hold: _remoteResumeInFlight,
+      );
     }
     return _persistProgress(
       position: state.position,
@@ -1765,10 +1781,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
   ///
   /// 调用方须保证会话仍有效（Ref 挂载）；记录归属于本会话 config 的
   /// serverUrl/userId/episodeId，而非发送时的当前账号。
+  ///
+  /// [watchedOnly]：只合并已看，记录以 position=0 哨兵登记，由发件箱保留已有断点。
   Future<bool> _persistProgress({
     required Duration position,
     required bool watched,
     bool hold = false,
+    bool watchedOnly = false,
   }) {
     if (_disposed || !_hasOpened) {
       return Future<bool>.value(true);
@@ -1793,7 +1812,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       serverUrl: config.serverUrl,
       userId: config.userId,
       episodeId: episodeId,
-      position: safePosition,
+      position: watchedOnly ? 0 : safePosition,
       watched: watched,
       updatedAt: DateTime.now().toUtc().toIso8601String(),
     );
@@ -1842,6 +1861,17 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _setState(state.copyWith(isWatched: true));
     }
   }
+
+  /// 只合并已看的同集记录：position=0 哨兵，发件箱据此保留已有断点。
+  static PendingProgress _watchedOnly(PendingProgress record) =>
+      PendingProgress(
+        serverUrl: record.serverUrl,
+        userId: record.userId,
+        episodeId: record.episodeId,
+        position: 0,
+        watched: true,
+        updatedAt: record.updatedAt,
+      );
 
   bool _isWatched(Duration position) {
     final totalMilliseconds = state.duration.inMilliseconds;

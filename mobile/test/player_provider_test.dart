@@ -253,6 +253,7 @@ void main() {
   _r22eTests();
   _r22fTests();
   _r22gTests();
+  _r22hTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -4719,6 +4720,205 @@ void _r22gTests() {
         isNotEmpty,
       );
       expect(_resumeRecords(harness.natives).single['watched'], isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+  });
+}
+
+/// R22H-P2_1 共用起步：时长 1440 秒（90% 阈值 1296），本地缓存 1290、服务端 1400 未看完；
+/// 远端 GET 超时后同一会话从 1290 起播，远端结果挂起由各测试决定何时放行。
+Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)> _r22hStart1290(
+  WidgetTester tester,
+) async {
+  final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+  final natives = _Natives(
+    animeApi: _pickerAnimeApi(),
+    progressApi: progress,
+    downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+    initialPrefs: {
+      'fan_web_resume_v1': _progressStoreJson({100: (1290, false)}),
+    },
+  );
+  final harness = await _mountWatchRoute(
+    tester,
+    natives: natives,
+    expectPlaying: false,
+  );
+  final config = _routeConfig(100, episodeNumber: 1);
+  final player = natives.players.single;
+  await _elapse(tester, const Duration(milliseconds: 900));
+  expect(player.opened.single.start, const Duration(seconds: 1290));
+  player.durationController.add(const Duration(minutes: 24));
+  player.setPosition(const Duration(seconds: 1290));
+  await _settleIo(tester);
+  expect(harness.stateOf(config).isRestoring, isFalse);
+  progress.remotePositions[100] = 1400;
+  final notifier = harness.container.read(playerProvider(config).notifier);
+  return (harness, progress, notifier);
+}
+
+Future<void> _r22hReleaseRemote(
+  WidgetTester tester,
+  _ScriptedProgressApi progress,
+) async {
+  progress.progressGate!.complete();
+  await _settleIo(tester, 20);
+}
+
+/// 已看上报全部位于领先断点 1400，且从未上报 1296 等低位置。
+void _r22hExpectWatchedAt1400(
+  _RouteHarness harness,
+  _ScriptedProgressApi progress,
+) {
+  final positives = progress.reports.where(
+    (c) => c.episodeId == 100 && c.position > 0,
+  );
+  expect(positives.where((c) => c.position < 1400), isEmpty);
+  final watched = positives.where((c) => c.watched);
+  expect(watched, isNotEmpty);
+  expect(watched.every((c) => c.position == 1400), isTrue);
+  expect(_outboxRecords(harness.natives), isEmpty);
+  final cached = _resumeRecords(harness.natives).single;
+  expect(cached['position'], 1400);
+  expect(cached['watched'], isTrue);
+}
+
+void _r22hTests() {
+  group('R22H-P2_1 同一会话迟到远端断点下自动已看不丢失', () {
+    final config = _routeConfig(100, episodeNumber: 1);
+
+    testWidgets('R22H-P2_1 先暂停 1296 再收到迟到 1400：保存 1400 且已看，上报 1400/已看', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22ePause(tester, harness, notifier, 1296);
+      expect(progress.reports.where((c) => c.episodeId == 100), isEmpty);
+      await _r22hReleaseRemote(tester, progress);
+      _r22hExpectWatchedAt1400(harness, progress);
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 先收到迟到 1400 再暂停 1296：保存 1400 且已看，上报 1400/已看', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22hReleaseRemote(tester, progress);
+      expect(_resumeRecords(harness.natives).single['position'], 1400);
+      await _r22ePause(tester, harness, notifier, 1296);
+      _r22hExpectWatchedAt1400(harness, progress);
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 阈值前 1295 先暂停再收到 1400：不判已看、无上报，保持 1400', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22ePause(tester, harness, notifier, 1295);
+      await _r22hReleaseRemote(tester, progress);
+      expect(progress.reports.where((c) => c.episodeId == 100), isEmpty);
+      final cached = _resumeRecords(harness.natives).single;
+      expect(cached['position'], 1400);
+      expect(cached['watched'], isFalse);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 阈值前 1295 收到 1400 后暂停：不判已看、无上报，保持 1400', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22hReleaseRemote(tester, progress);
+      await _r22ePause(tester, harness, notifier, 1295);
+      expect(progress.reports.where((c) => c.episodeId == 100), isEmpty);
+      final cached = _resumeRecords(harness.natives).single;
+      expect(cached['position'], 1400);
+      expect(cached['watched'], isFalse);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 收到 1400 后定时器在 1300 自动保存：已看合并、位置保持 1400', (
+      tester,
+    ) async {
+      final (harness, progress, _) = await _r22hStart1290(tester);
+      await _r22hReleaseRemote(tester, progress);
+      harness.natives.players.single.setPosition(const Duration(seconds: 1300));
+      await _settleIo(tester, 2);
+      await _elapse(tester, const Duration(seconds: 16));
+      await _settleIo(tester, 10);
+      _r22hExpectWatchedAt1400(harness, progress);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 收到 1400 后在 1296 退出播放器：末次保存合并已看、位置保持 1400', (
+      tester,
+    ) async {
+      final (harness, progress, _) = await _r22hStart1290(tester);
+      await _r22hReleaseRemote(tester, progress);
+      harness.natives.players.single.setPosition(const Duration(seconds: 1296));
+      await _settleIo(tester, 2);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(find.byType(PlayerScreen), findsNothing);
+      _r22hExpectWatchedAt1400(harness, progress);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 收到 1400 后主动回拖到 1300 暂停：保存较低的 1300 且已看', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22hReleaseRemote(tester, progress);
+      await notifier.seek(const Duration(seconds: 1300));
+      await _settleIo(tester, 2);
+      await _r22ePause(tester, harness, notifier, 1300);
+      expect(
+        progress.reports
+            .where((c) => c.episodeId == 100 && c.position > 0)
+            .map((c) => (c.position, c.watched))
+            .toList(),
+        [(1300, true)],
+      );
+      final cached = _resumeRecords(harness.natives).single;
+      expect(cached['position'], 1300);
+      expect(cached['watched'], isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22H-P2_1 断点 1400 恢复失败从头播、追上前到达 1300 暂停：只合并已看、位置保持 1400', (
+      tester,
+    ) async {
+      final progress = _ScriptedProgressApi()..remotePositions[100] = 1400;
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        onPlayerCreated: (player) => player.ignoreSeeks = true,
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final player = natives.players.single;
+      expect(player.opened.single.start, const Duration(seconds: 1400));
+      await _elapse(tester, const Duration(seconds: 8));
+      expect(harness.stateOf(config).savedPosition, 1400);
+      expect(find.text('断点恢复失败，已从头播放'), findsWidgets);
+      player.durationController.add(const Duration(minutes: 24));
+      await _settleIo(tester, 2);
+      final notifier = harness.container.read(playerProvider(config).notifier);
+      await _r22ePause(tester, harness, notifier, 1295);
+      expect(progress.reports.where((c) => c.position > 0), isEmpty);
+      await _r22ePause(tester, harness, notifier, 1300);
+      _r22hExpectWatchedAt1400(harness, progress);
       expect(tester.takeException(), isNull);
       await harness.unmount();
     });
