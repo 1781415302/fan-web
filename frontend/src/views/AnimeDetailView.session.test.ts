@@ -186,28 +186,51 @@ describe('R22H-P2_2 missing-episode cleanup requests are bound to the session th
   })
 
   describe('R22I-P3_1 the detail page passes its recorded session token instead of letting the API re-read storage', () => {
-    // 模拟评审的做法：localStorage 的 token 读取前 n 次返回 A，之后返回 B（两次读取之间凭据变化）。
+    // 模拟评审的做法：第 n 次读取 token 之后，另一标签页把存储里的凭据真正换成 B。
+    // 替身必须挂在应用实际读取的存储对象上：jsdom 的 localStorage 方法在 Storage.prototype 上；
+    // Node 26 下 src/test/setup.ts 安装的内存存储替身是普通对象，方法是它自己的属性，
+    // 只监听 Storage.prototype 时调用次数为 0、切换不会发生，测试会空转通过。
     function switchToBAfterReads(n: number) {
-      const realGetItem = Storage.prototype.getItem
-      let reads = 0
-      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
-        if (key !== TOKEN_STORAGE_KEY) return realGetItem.call(this, key)
-        reads += 1
-        return reads <= n ? 'fixture-A' : 'fixture-B'
+      const storage = window.localStorage
+      const owner: Storage = Object.prototype.hasOwnProperty.call(storage, 'getItem') ? storage : Object.getPrototypeOf(storage)
+      const realGetItem = owner.getItem
+      const realSetItem = storage.setItem.bind(storage)
+      const state = { reads: 0, switched: false }
+      vi.spyOn(owner, 'getItem').mockImplementation(function (this: Storage, key: string) {
+        const value = realGetItem.call(this, key)
+        if (key === TOKEN_STORAGE_KEY) {
+          state.reads += 1
+          if (state.reads === n) {
+            realSetItem(TOKEN_STORAGE_KEY, 'fixture-B')
+            state.switched = true
+          }
+        }
+        return value
       })
+      return state
+    }
+
+    // 切换确实发生：替身观察到了第 n 次之后的读取，存储里的凭据已是 B。
+    function expectSwitchHappened(state: { reads: number; switched: boolean }, n: number) {
+      expect(state.switched).toBe(true)
+      expect(state.reads).toBeGreaterThan(n)
+      expect(window.localStorage.getItem(TOKEN_STORAGE_KEY)).toBe('fixture-B')
     }
 
     it('R22I-P3_1 reviewer repro (preview): the token changes right after the page records it — the preview still carries A', async () => {
       const wrapper = mountAsA()
       await flushPromises()
-      // 页面记录会话 token 读 1 次。
-      switchToBAfterReads(1)
+      // 页面记录会话 token 读 1 次，紧接着凭据被换成 B。
+      const state = switchToBAfterReads(1)
       clickSync(wrapper, '清理失效剧集')
       await flushPromises()
       const request = findSent('/admin/animes/1/missing')!
       expect(request.authorization).toBe('Bearer fixture-A')
+      expectSwitchHappened(state, 1)
       request.respond(ok(preview))
       await flushPromises()
+      // 页面也感知到了会话变化：迟到的预览不写回。
+      expect(wrapper.text()).toContain('登录会话已变化，请重新预览')
       wrapper.unmount()
     })
 
@@ -215,15 +238,18 @@ describe('R22H-P2_2 missing-episode cleanup requests are bound to the session th
       const wrapper = mountAsA()
       await flushPromises()
       await previewAsA(wrapper)
-      // 确认前复核 1 次 + 发送前紧邻复核 1 次。
-      switchToBAfterReads(2)
+      // 确认前复核 1 次 + 发送前紧邻复核 1 次，紧接着凭据被换成 B。
+      const state = switchToBAfterReads(2)
       clickSync(wrapper, '确认清理')
       await flushPromises()
       const request = findSent('/admin/animes/1/missing/cleanup')!
       expect(request).toBeDefined()
       expect(request.authorization).toBe('Bearer fixture-A')
+      expectSwitchHappened(state, 2)
       request.respond(ok({ deleted: 1 }))
       await flushPromises()
+      expect(wrapper.text()).toContain('登录会话已变化，请重新预览')
+      expect(wrapper.text()).not.toContain('已清理')
       wrapper.unmount()
     })
 
