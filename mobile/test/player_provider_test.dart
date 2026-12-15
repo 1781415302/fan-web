@@ -4420,8 +4420,56 @@ Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)> _r22fLate720(
   return (harness, progress, notifier);
 }
 
+/// R22F-P1_1 复审：双请求均超时，第二次查询先结束（[fresh]），用户在第二次播放中主动回拖到
+/// 100 成功后，第一次查询才迟到返回 720 并写入缓存。
+Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)>
+_r22fSeekThenLate720(WidgetTester tester, int? fresh) async {
+  final (harness, progress, firstGate, secondGate, notifier) =
+      await _r22eDualTimeout(tester);
+  _r22eRelease(progress, secondGate, fresh);
+  await _settleIo(tester, 30);
+  await notifier.seek(const Duration(seconds: 100));
+  await _settleIo(tester, 2);
+  harness.natives.players.last.setPosition(const Duration(seconds: 100));
+  await _settleIo(tester, 2);
+  _r22eRelease(progress, firstGate, 720);
+  await _settleIo(tester, 30);
+  return (harness, progress, notifier);
+}
+
 void _r22fTests() {
   group('R22F-P1_1 发件箱统一裁决自动保存', () {
+    for (final fresh in [null, 200]) {
+      testWidgets(
+        'R22F-P1_1 复审 新查询${fresh ?? '失败'}后主动回拖到 100，旧查询 720 迟到：110 暂停照常保存上报',
+        (tester) async {
+          final (harness, progress, notifier) = await _r22fSeekThenLate720(
+            tester,
+            fresh,
+          );
+          await _r22ePause(tester, harness, notifier, 110);
+          expect(_r22cReportedPositions(progress).toList(), [110]);
+          expect(_outboxRecords(harness.natives), isEmpty);
+          expect(_resumeRecords(harness.natives).single['position'], 110);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+    }
+
+    testWidgets('R22F-P1_1 复审 回拖到 100 后旧查询 720 迟到：定时器自动保存 120 照常保存上报', (
+      tester,
+    ) async {
+      final (harness, progress, _) = await _r22fSeekThenLate720(tester, null);
+      harness.natives.players.last.setPosition(const Duration(seconds: 120));
+      await _settleIo(tester, 2);
+      await _elapse(tester, const Duration(seconds: 16));
+      expect(_r22cReportedPositions(progress), contains(120));
+      expect(_resumeRecords(harness.natives).single['position'], 120);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
     for (final fresh in [null, 200, 720]) {
       testWidgets(
         'R22F-P1_1 场景一 新查询${fresh ?? '失败'}先结束、旧查询 720 后到：208 暂停不覆盖 720',

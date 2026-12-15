@@ -314,6 +314,9 @@ class PlayerNotifier extends Notifier<PlayerState> {
   int? _writerToken;
   int? _writeBase;
 
+  /// 最近一次主动 seek 成功时的写入次序：发起早于它的查询迟到结果不阻止本会话回看保存。
+  int? _seekOrder;
+
   /// 用户主动 seek 成功次数；迟到远端断点只在请求发出后没有成功 seek 时才保护
   /// （失败的 seek 不算用户已调整进度）。
   int _seekSuccessSeq = 0;
@@ -1509,9 +1512,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _heldProgress = null;
       // 主动 seek 成功：推进自动保存起点，此后允许保存低于既有断点的回看位置。
       if (_writeBase != null) {
-        _writeBase = ref
-            .read(progressOutboxProvider)
-            .revisionOf(config.serverUrl, config.userId, config.episodeId);
+        final outbox = ref.read(progressOutboxProvider);
+        _writeBase = outbox.revisionOf(
+          config.serverUrl,
+          config.userId,
+          config.episodeId,
+        );
+        _seekOrder = outbox.reserveWriteOrder();
       }
       _setState(state.copyWith(position: target, isCompleted: false));
     } catch (_) {
@@ -1806,6 +1813,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       record,
       writer: _writerToken,
       autoBase: _writeBase,
+      seekOrder: _seekOrder,
     );
     // 先完成持久化再异步启动补报；长寿命发件箱继续发送，不读失效 ref。
     unawaited(

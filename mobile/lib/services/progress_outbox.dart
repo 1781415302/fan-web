@@ -104,9 +104,10 @@ class ProgressOutbox {
   final Map<String, int> _pendingOrders = <String, int>{};
 
   /// 按身份键记录产生当前有效断点位置的来源：写入者标识（persist 传入的会话标识；远端结果
-  /// 与未标识写入为 0）及其写入后的版本号，供自动保存的最终裁决区分"其他来源的新断点"。
-  final Map<String, ({int writer, int revision})> _positionSources =
-      <String, ({int writer, int revision})>{};
+  /// 与未标识写入为 0）、写入后的版本号，以及发起次序（persist/暂存取号时的写入次序；远端
+  /// 结果为其查询发起次序），供自动保存的最终裁决区分"其他来源的新断点"。
+  final Map<String, ({int writer, int revision, int order})> _positionSources =
+      <String, ({int writer, int revision, int order})>{};
 
   /// 按身份键记录最近一次 [_confirmSent] 确认后的版本号，以及正在发送中的键：
   /// 供 [acceptRemote] 容忍分支判断被取代的较早写入是否已（或正在）上报到服务端。
@@ -133,11 +134,14 @@ class ProgressOutbox {
   /// 重读有效断点（pending 优先，否则确认缓存）：非已看的自动写低于该断点、且该断点由其他
   /// 来源（其他会话的写入或远端结果）在 [autoBase] 之后产生时拒绝写入，返回 true（无需写入，
   /// 不落盘、补报无新记录可发）。本会话自己的写入与 [autoBase] 之前已存在的断点不阻止写入。
+  /// [seekOrder]：本会话最近一次主动 seek 成功时经 [reserveWriteOrder] 取得的次序；发起次序
+  /// 早于它的来源（如 seek 前已发出、seek 后才迟到的远端查询）不阻止写入，用户回看优先。
   Future<bool> persist(
     SessionStamp owner,
     PendingProgress record, {
     int? writer,
     int? autoBase,
+    int? seekOrder,
   }) => _persistOrdered(
     owner,
     record,
@@ -145,6 +149,7 @@ class ProgressOutbox {
     onlyIfNoNewer: false,
     writer: writer,
     autoBase: autoBase,
+    seekOrder: seekOrder,
   );
 
   /// 本集当前版本号（同步读取，供播放器登记自动保存起点版本）。
@@ -206,6 +211,7 @@ class ProgressOutbox {
     int? sinceRevision,
     int? writer,
     int? autoBase,
+    int? seekOrder,
   }) {
     if (!_belongsTo(owner, record) || record.position < 0 || !_owns(owner)) {
       return Future<bool>.value(false);
@@ -238,7 +244,8 @@ class ProgressOutbox {
             effective > record.position &&
             source != null &&
             source.writer != writer &&
-            source.revision > autoBase) {
+            source.revision > autoBase &&
+            (seekOrder == null || source.order > seekOrder)) {
           // 起点之后其他来源产生的领先断点：自动播放进度不得回退它（主动 seek 会推进起点）。
           return true;
         }
@@ -275,7 +282,7 @@ class ProgressOutbox {
       }
       await _writeStore(_storageKey, pending);
       _touch(key, order: order);
-      _markSource(key, writer);
+      _markSource(key, writer, order);
       _pendingOrders[key] = order;
       _persistedOrders[key] = order > newest ? order : newest;
       return true;
@@ -481,7 +488,8 @@ class ProgressOutbox {
           _touch(key, order: requestOrder);
         }
         if (remoteSourced || reassert) {
-          _markSource(key, writer);
+          // 发起次序缺省按当前最新次序（视为最新查询）。
+          _markSource(key, writer, requestOrder ?? _writeOrder);
         }
         return true;
       } on StateError {
@@ -514,7 +522,7 @@ class ProgressOutbox {
       all[record.identityKey] = merged;
       await _writeStore(_storageKey, all);
       _touch(record.identityKey);
-      _markSource(record.identityKey, null);
+      _markSource(record.identityKey, null, _writeOrder);
     } on StateError {
       // 旧入口保持不抛：整份不可解析时禁止空写覆盖，写入失败保留原内容。
     }
@@ -809,10 +817,11 @@ class ProgressOutbox {
   static String _keyOf(SessionStamp owner, int episodeId) =>
       '${owner.serverUrl}|${owner.userId}|$episodeId';
 
-  void _markSource(String key, int? writer) {
+  void _markSource(String key, int? writer, int order) {
     _positionSources[key] = (
       writer: writer ?? 0,
       revision: _revisions[key] ?? 0,
+      order: order,
     );
   }
 
