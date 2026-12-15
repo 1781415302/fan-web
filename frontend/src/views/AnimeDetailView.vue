@@ -11,6 +11,15 @@ const EDIT_FIELDS = ['title', 'title_cn', 'summary', 'ep_count', 'file_path'] as
 // 保存成功的广播（模块级）：发出请求的页面实例即使已切走或卸载，同一番剧当前打开的其他编辑表单
 // 也能收到本次已写入服务器的字段，合并到用户尚未修改的字段上，避免下一次保存用过期值覆盖。
 const animeSavedListeners = new Set<(id: number, saved: EditFields) => void>()
+
+// 每部番剧的保存版本（模块级）：保存成功即递增并记下已写入的字段。详情加载发起时记录版本，
+// 响应回来时版本已变（加载期间有保存成功，响应可能是保存前生成的旧数据），则把期间最后一次
+// 保存的字段合并到加载结果上，页面尚未加载完成时错过的保存广播也不会丢失。
+const animeSaveRecords = new Map<number, { version: number; saved: EditFields }>()
+
+function animeSaveVersion(id: number) {
+  return animeSaveRecords.get(id)?.version ?? 0
+}
 </script>
 
 <script setup lang="ts">
@@ -138,13 +147,16 @@ async function load() {
   error.value = ''
   scanError.value = ''
   scanMessage.value = ''
+  const saveVersion = animeSaveVersion(id)
   try {
-    const [currentAnime, currentEpisodes, currentProgress] = await Promise.all([
+    const [loadedAnime, currentEpisodes, currentProgress] = await Promise.all([
       getAnime(id),
       listEpisodes(id),
       getAnimeProgress(id),
     ])
     if (!isLoadCurrent(seq, id)) return
+    const savedMeanwhile = animeSaveVersion(id) !== saveVersion ? animeSaveRecords.get(id)?.saved : undefined
+    const currentAnime = savedMeanwhile ? { ...loadedAnime, ...savedMeanwhile } : loadedAnime
     // 展示的番剧换了：旧番剧的编辑表单作废，新番剧从干净状态开始编辑。
     if (anime.value?.id !== currentAnime.id) resetEditForm()
     anime.value = currentAnime
@@ -227,6 +239,7 @@ async function saveEdit() {
   }
   try {
     await updateAnime(id, payload)
+    animeSaveRecords.set(id, { version: animeSaveVersion(id) + 1, saved: payload })
     for (const listener of animeSavedListeners) listener(id, payload)
     if (!isOpOwned(seq, id)) return
     if (session === editSession) {

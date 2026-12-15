@@ -1497,3 +1497,181 @@ describe('R22F-P2_1 a reopened edit form merges the earlier successful save into
     wrapper.unmount()
   })
 })
+
+describe('R22G-P2_2 a detail load that overlaps a successful save of the same anime does not bring back the old fields', () => {
+  function animeOf(id: number) {
+    return {
+      id,
+      title: `Anime ${id}`,
+      title_cn: '',
+      bangumi_id: 9500 + id,
+      cover: '',
+      summary: 'summary',
+      ep_count: 4,
+      file_path: `dir${id}`,
+      created_at: '',
+    }
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.clearAllMocks()
+    routeHolder.route!.params.id = '1'
+    asMock(getAnime).mockImplementation(async (id: number) => animeOf(id))
+    asMock(listEpisodes).mockResolvedValue([ep3, ep4])
+    asMock(getAnimeProgress).mockResolvedValue([])
+    asMock(updateAnime).mockResolvedValue(undefined)
+  })
+
+  // 本组挂载的页面统一登记：用例中途失败时 afterEach 也会卸载，避免残留实例的广播监听与路由侦听干扰后续用例。
+  const wrappers: ReturnType<typeof mount>[] = []
+  function mountTracked() {
+    const wrapper = mountDetail(true)
+    wrappers.push(wrapper)
+    return wrapper
+  }
+
+  afterEach(async () => {
+    for (const wrapper of wrappers.splice(0)) {
+      try {
+        wrapper.unmount()
+      } catch {
+        // 用例内已卸载。
+      }
+    }
+    await drainPendingSaves()
+    vi.restoreAllMocks()
+  })
+
+  function field(wrapper: ReturnType<typeof mount>, id: string) {
+    return (wrapper.find(id).element as HTMLInputElement).value
+  }
+
+  // 步骤 1：修改标题与文件目录并提交，保存请求挂起。
+  async function firstSave(wrapper: ReturnType<typeof mount>) {
+    await flushPromises()
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    await wrapper.find('#edit-title').setValue('first edit')
+    await wrapper.find('#edit-file-path').setValue('new-dir')
+    await wrapper.find('form.edit-form').trigger('submit')
+    expect(updateAnime).toHaveBeenCalledTimes(1)
+  }
+
+  // 步骤 6：只改简介再保存，核对发往后端的最终字段。
+  async function secondSaveOnlySummary(wrapper: ReturnType<typeof mount>) {
+    expect(wrapper.find('#detail-title').text()).toBe('first edit')
+    await findButton(wrapper, '编辑信息')!.trigger('click')
+    expect(field(wrapper, '#edit-title')).toBe('first edit')
+    expect(field(wrapper, '#edit-file-path')).toBe('new-dir')
+    await wrapper.find('#edit-summary').setValue('second summary')
+    await wrapper.find('form.edit-form').trigger('submit')
+    await flushPromises()
+    expect(updateAnime).toHaveBeenCalledTimes(2)
+    expect(updateAnime).toHaveBeenLastCalledWith(1, {
+      title: 'first edit',
+      title_cn: '',
+      summary: 'second summary',
+      ep_count: 4,
+      file_path: 'new-dir',
+    })
+  }
+
+  it('R22G-P2_2 reviewer repro (detail request delayed): save → leave and re-enter → save succeeds while loading → old detail lands → second save keeps title and directory', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const first = mountTracked()
+    await firstSave(first)
+    first.unmount()
+
+    const lateDetail = deferred<ReturnType<typeof animeOf>>()
+    asMock(getAnime).mockImplementationOnce(() => lateDetail.promise)
+    const second = mountTracked()
+    await flushPromises()
+    expect(second.text()).toContain('加载中')
+    pendingFirst.resolve()
+    await flushPromises()
+    // 详情响应在保存前生成（旧数据），但在保存成功之后才返回。
+    lateDetail.resolve(animeOf(1))
+    await flushPromises()
+    expect(second.text()).not.toContain('加载中')
+    await secondSaveOnlySummary(second)
+    second.unmount()
+  })
+
+  it('R22G-P2_2 reviewer repro (progress request delayed): the detail already returned old data, the save succeeds before the load finishes', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const first = mountTracked()
+    await firstSave(first)
+    first.unmount()
+
+    const lateProgress = deferred<never[]>()
+    asMock(getAnimeProgress).mockImplementationOnce(() => lateProgress.promise)
+    const second = mountTracked()
+    await flushPromises()
+    expect(second.text()).toContain('加载中')
+    pendingFirst.resolve()
+    await flushPromises()
+    lateProgress.resolve([])
+    await flushPromises()
+    await secondSaveOnlySummary(second)
+    second.unmount()
+  })
+
+  it('R22G-P2_2 a reload in flight on the same mounted page (A→B→A) also keeps the fields saved meanwhile', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const wrapper = mountTracked()
+    await firstSave(wrapper)
+    routeHolder.route!.params.id = '2'
+    await flushPromises()
+    const lateDetail = deferred<ReturnType<typeof animeOf>>()
+    asMock(getAnime).mockImplementationOnce(() => lateDetail.promise)
+    routeHolder.route!.params.id = '1'
+    await flushPromises()
+    pendingFirst.resolve()
+    await flushPromises()
+    lateDetail.resolve(animeOf(1))
+    await flushPromises()
+    await secondSaveOnlySummary(wrapper)
+    wrapper.unmount()
+  })
+
+  it('R22G-P2_2 guard: a load started after the save finished uses the server data as is', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const first = mountTracked()
+    await firstSave(first)
+    first.unmount()
+    pendingFirst.resolve()
+    await flushPromises()
+    // 保存完成后才开始的加载：服务器已有更新的数据（例如其他客户端改名），不得被本页旧的保存值覆盖。
+    asMock(getAnime).mockImplementation(async (id: number) => ({ ...animeOf(id), title: 'renamed later', file_path: 'later-dir' }))
+    const second = mountTracked()
+    await flushPromises()
+    expect(second.find('#detail-title').text()).toBe('renamed later')
+    await findButton(second, '编辑信息')!.trigger('click')
+    expect(field(second, '#edit-file-path')).toBe('later-dir')
+    second.unmount()
+  })
+
+  it('R22G-P2_2 guard: a save that fails while the remounted page is loading merges nothing', async () => {
+    const pendingFirst = saveDeferred()
+    asMock(updateAnime).mockReturnValueOnce(pendingFirst.promise)
+    const first = mountTracked()
+    await firstSave(first)
+    first.unmount()
+    const lateDetail = deferred<ReturnType<typeof animeOf>>()
+    asMock(getAnime).mockImplementationOnce(() => lateDetail.promise)
+    const second = mountTracked()
+    await flushPromises()
+    pendingFirst.reject(new ApiError(9999, '第一次保存失败'))
+    await flushPromises()
+    lateDetail.resolve(animeOf(1))
+    await flushPromises()
+    expect(second.find('#detail-title').text()).toBe('Anime 1')
+    await findButton(second, '编辑信息')!.trigger('click')
+    expect(field(second, '#edit-file-path')).toBe('dir1')
+    second.unmount()
+  })
+})
