@@ -255,6 +255,7 @@ void main() {
   _r22gTests();
   _r22hTests();
   _r22iTests();
+  _r22jTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -5107,5 +5108,86 @@ void _r22iTests() {
         await harness.unmount();
       });
     }
+  });
+}
+
+void _r22jTests() {
+  group('R22J-P3_1 旧会话补报已看确认后当前播放器同步已看', () {
+    testWidgets('R22J-P3_1 1296 退出后重开同集，新请求先返回、旧会话已看补报成功：当前播放器无需暂停即显示已看', (
+      tester,
+    ) async {
+      final (harness, progress, firstGate, secondGate) = await _r22iExitReopen(
+        tester,
+        1295,
+        1296,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      _r22eRelease(progress, secondGate, 1400);
+      await _settleIo(tester, 30);
+      expect(harness.stateOf(config).isWatched, isFalse);
+      expect(_markButton(tester).onPressed, isNotNull);
+      _r22eRelease(progress, firstGate, 1400);
+      await _settleIo(tester, 30);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.watched),
+        isNotEmpty,
+      );
+      expect(_resumeRecords(harness.natives).single['watched'], isTrue);
+      // 未再暂停：当前会话已看状态与按钮随确认同步。
+      expect(harness.stateOf(config).isWatched, isTrue);
+      expect(_markButton(tester).onPressed, isNull);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22J-P3_1 旧集 100 已看补报确认时当前播放的是第 5 话：第 5 话不受影响', (
+      tester,
+    ) async {
+      final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+        initialPrefs: {
+          'fan_web_resume_v1': _progressStoreJson({100: (1295, false)}),
+        },
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final first = natives.players.single;
+      await _elapse(tester, const Duration(milliseconds: 900));
+      first.durationController.add(const Duration(minutes: 24));
+      first.setPosition(const Duration(seconds: 1295));
+      await _settleIo(tester);
+      first.setPosition(const Duration(seconds: 1296));
+      await _settleIo(tester, 2);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(PlayerScreen)),
+      ).removeCurrentSnackBar();
+      await _settleIo(tester);
+      await tester.tap(find.byTooltip('下一集'));
+      await _settleIo(tester, 30);
+      expect(natives.players, hasLength(2));
+      expect(find.text('番剧  第5话'), findsOneWidget);
+      final config = _routeConfig(105, episodeNumber: 5);
+      final second = natives.players.last;
+      second.durationController.add(const Duration(minutes: 24));
+      second.setPosition(const Duration(seconds: 30));
+      await _settleIo(tester, 2);
+
+      _r22eRelease(progress, progress.progressGate!, 1400);
+      await _settleIo(tester, 30);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.watched),
+        isNotEmpty,
+      );
+      expect(harness.stateOf(config).isWatched, isFalse);
+      expect(_markButton(tester).onPressed, isNotNull);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
   });
 }

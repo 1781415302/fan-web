@@ -54,7 +54,9 @@ class PendingProgress {
 }
 
 final progressOutboxProvider = Provider<ProgressOutbox>((ref) {
-  return ProgressOutbox(ref);
+  final outbox = ProgressOutbox(ref);
+  ref.onDispose(outbox._closeWatchedConfirmations);
+  return outbox;
 });
 
 /// 单次发送的结果：跳过（无记录）、已确认、永久失效（1002）、停止本轮。
@@ -117,6 +119,15 @@ class ProgressOutbox {
   /// 已排入网络链但尚未开始的单集补报：同键只安排一次后继。
   final Map<String, ({SessionStamp owner, Future<bool> future})>
   _queuedFlushes = <String, ({SessionStamp owner, Future<bool> future})>{};
+
+  /// 服务端确认某集 watched=true 的上报后广播其身份键（serverUrl|userId|episodeId），
+  /// 供正在播放该集的会话同步已看状态（含旧会话补报确认，R22J-P3_1）。
+  final StreamController<String> _watchedConfirmed =
+      StreamController<String>.broadcast();
+
+  Stream<String> get watchedConfirmations => _watchedConfirmed.stream;
+
+  void _closeWatchedConfirmations() => _watchedConfirmed.close();
 
   SharedPreferences get _prefs => _ref.read(sharedPreferencesProvider);
   ProgressApi get _progressApi => _ref.read(progressApiProvider);
@@ -460,43 +471,61 @@ class ProgressOutbox {
             return false;
           }
         }
-        var droppedPending = false;
-        var droppedWatched = false;
-        if (pending.containsKey(key)) {
-          if (!changed) {
-            return false;
-          }
-          // 快照时无 pending：它由早于本查询的写入（旧会话补写）留下，由本查询结果取代。
-          // 位置被取代，但其已看并入结果（R22I-P2_2）。
-          droppedPending = true;
-          droppedWatched = pending[key]!.watched;
-          pending.remove(key);
-          await _writeStore(_storageKey, pending);
-          _pendingOrders.remove(key);
-          _touch(key, order: requestOrder);
+        // 先落盘可恢复的 pending、再写确认缓存、最后才删除被取代的 pending（R22J-P2_1）：
+        // 任一步存储失败都不丢失待同步记录；未获服务端确认的已看只进 pending，不写入确认缓存。
+        final dropped = pending[key];
+        if (dropped != null && !changed) {
+          return false;
         }
+        // 快照时无 pending：它由早于本查询的写入（旧会话补写）留下，由本查询结果取代。
+        // 位置被取代，但其已看并入结果（R22I-P2_2）。
+        final droppedPending = dropped != null;
+        final droppedWatched = dropped?.watched ?? false;
         final resume = _readStore(_resumeKey);
         final current = resume[key];
         final position = progress.position > 0
             ? progress.position
             : (current?.position ?? 0);
-        final watched =
-            progress.watched || (current?.watched ?? false) || droppedWatched;
+        // 确认缓存只记服务端已确认的已看（远端结果或既有确认缓存）。
+        final confirmedWatched =
+            progress.watched || (current?.watched ?? false);
+        final watched = confirmedWatched || droppedWatched;
         // 被丢弃 pending 的已看尚未被远端确认：与重新上报相同，以本查询次序写 pending 补报。
         final reportWatched = droppedWatched && !progress.watched;
         // 有效断点位置由远端结果决定（丢弃了较早 pending 或改变了缓存位置）：来源记为远端。
         final remoteSourced = droppedPending || current?.position != position;
-        if (current == null ||
+        final writeResume =
+            current == null ||
             current.position != position ||
-            current.watched != watched) {
-          resume[key] = PendingProgress(
+            current.watched != confirmedWatched;
+        final resumeRecord = writeResume
+            ? PendingProgress(
+                serverUrl: owner.serverUrl,
+                userId: owner.userId,
+                episodeId: progress.episodeId,
+                position: position,
+                watched: confirmedWatched,
+                updatedAt: _remoteTimestamp(progress.updatedAt),
+              )
+            : current;
+        final repend = (reassert || reportWatched) && position > 0;
+        if (repend) {
+          // 以本查询次序原位替换 pending（单次写入，不先删后建），由调用方随后触发的补报
+          // 重新上报远端位置与已看。
+          pending[key] = PendingProgress(
             serverUrl: owner.serverUrl,
             userId: owner.userId,
             episodeId: progress.episodeId,
             position: position,
             watched: watched,
-            updatedAt: _remoteTimestamp(progress.updatedAt),
+            updatedAt: _nextTimestamp([resumeRecord.updatedAt]),
           );
+          await _writeStore(_storageKey, pending);
+          _pendingOrders[key] = requestOrder!;
+          _touch(key, order: requestOrder);
+        }
+        if (writeResume) {
+          resume[key] = resumeRecord;
           _trimResume(resume, owner.serverUrl, owner.userId);
           await _writeStore(_resumeKey, resume);
           _touch(key, order: requestOrder);
@@ -505,19 +534,10 @@ class ProgressOutbox {
             _persistedOrders[key] = requestOrder;
           }
         }
-        if ((reassert || reportWatched) && position > 0) {
-          // 以本查询次序写 pending，由调用方随后触发的补报重新上报远端位置。
-          final again = _readStore(_storageKey);
-          again[key] = PendingProgress(
-            serverUrl: owner.serverUrl,
-            userId: owner.userId,
-            episodeId: progress.episodeId,
-            position: position,
-            watched: watched,
-            updatedAt: _nextTimestamp([resume[key]?.updatedAt]),
-          );
-          await _writeStore(_storageKey, again);
-          _pendingOrders[key] = requestOrder!;
+        if (droppedPending && !repend) {
+          pending.remove(key);
+          await _writeStore(_storageKey, pending);
+          _pendingOrders.remove(key);
           _touch(key, order: requestOrder);
         }
         if (remoteSourced || reassert) {
@@ -728,6 +748,9 @@ class ProgressOutbox {
       return stopped;
     }
     final stillOwned = await _confirmSent(owner, record);
+    if (stillOwned && record.watched && !_watchedConfirmed.isClosed) {
+      _watchedConfirmed.add(key);
+    }
     return (
       outcome: _SendOutcome.confirmed,
       watched: stillOwned && record.watched,

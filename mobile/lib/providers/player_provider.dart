@@ -347,6 +347,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
           WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed,
     );
     _setupListeners();
+    _subscriptions.add(
+      ref
+          .read(progressOutboxProvider)
+          .watchedConfirmations
+          .listen(_handleWatchedConfirmed),
+    );
     // 真实 autoDispose 回调内禁止读取 state/ref：只同步标记关闭、解除计时与订阅，
     // 并与显式 dispose() 共用同一释放 Future。
     ref.onDispose(() {
@@ -1855,6 +1861,19 @@ class PlayerNotifier extends Notifier<PlayerState> {
       }, onError: (Object _, StackTrace _) {}),
     );
     return persisted;
+  }
+
+  /// 发件箱确认本会话所属身份与剧集 watched=true（含旧会话补报）：同步当前已看状态，
+  /// 无需等待下一次暂存或暂停（R22J-P3_1）。其他剧集或身份的确认不影响本会话。
+  void _handleWatchedConfirmed(String identityKey) {
+    if (!_mayApplyAsyncResult() || state.isWatched) {
+      return;
+    }
+    if (identityKey !=
+        '${config.serverUrl}|${config.userId}|${config.episodeId}') {
+      return;
+    }
+    _setState(state.copyWith(isWatched: true));
   }
 
   /// 后台单集补报：会话与身份未变时只合并服务端确认的 true，后来的 false 不覆盖 true。

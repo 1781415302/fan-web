@@ -1107,6 +1107,153 @@ void main() {
       expect(after.pending, isTrue);
     });
 
+    // R22J-P2_1：pending 1296 已看、首次上报失败；容忍分支以远端 1400（未看）合并时存储失败。
+    // (失败键, 该键第几次写入起失败)：缓存写失败、第二次 pending 写失败、第一次 pending 写失败。
+    for (final watchedPending in [true, false]) {
+      for (final (failKey, nth) in [
+        ('fan_web_resume_v1', 1),
+        ('progress_outbox_v1', 2),
+        ('progress_outbox_v1', 1),
+      ]) {
+        for (final mode in _FailMode.values) {
+          test('R22J-P2_1 合并远端时存储失败（${watchedPending ? '已看' : '未看'} pending，'
+              '$failKey 第 $nth 次写起 ${mode.name}）：恢复后 pending 仍在可补报', () async {
+            final armed = _ArmedPreferences(prefs);
+            container.dispose();
+            container = buildContainer(armed);
+            outbox = container.read(progressOutboxProvider);
+            final snap = await outbox.snapshot(ownerA, 50);
+            await outbox.persist(
+              ownerA,
+              progressOf(50, 1296, watched: watchedPending),
+            );
+            progressApi.errorsByEpisode[50] = DioException(
+              requestOptions: RequestOptions(path: '/api/progress/50'),
+              type: DioExceptionType.connectionTimeout,
+            );
+            expect(await outbox.flushEpisode(ownerA, 50), isFalse);
+            final requestOrder = outbox.reserveWriteOrder();
+            armed.arm(failKey, nth, mode);
+            final accepted = await outbox.acceptRemote(
+              ownerA,
+              const EpisodeProgress(
+                episodeId: 50,
+                position: 1400,
+                watched: false,
+                updatedAt: '2026-01-01T00:00:00Z',
+              ),
+              snap.revision,
+              requestOrder: requestOrder,
+              tolerateOlderWrites: true,
+            );
+
+            // 恢复存储并重新初始化（同一底层存储的新发件箱实例）。
+            container.dispose();
+            container = buildContainer(prefs);
+            outbox = container.read(progressOutboxProvider);
+            progressApi.errorsByEpisode.remove(50);
+            progressApi.reports.clear();
+            // 未获服务端确认的已看不得提前写成确认缓存。
+            expect(
+              rawStore('fan_web_resume_v1')['http://a|1|50']?['watched'] ??
+                  false,
+              isFalse,
+            );
+            final restored = await outbox.snapshot(ownerA, 50);
+            if (!watchedPending && accepted) {
+              // 未看的较早 pending 已被远端 1400 完整取代：合并成功后清除属正常。
+              expect(restored.pending, isFalse);
+              expect(restored.local?.position, 1400);
+              return;
+            }
+            expect(restored.pending, isTrue);
+            expect(restored.local?.watched, watchedPending);
+            expect(restored.local!.position, greaterThanOrEqualTo(1296));
+            await outbox.flushEpisode(ownerA, 50);
+            expect(progressApi.reports, hasLength(1));
+            expect(progressApi.reports.single.$3, watchedPending);
+            final after = await outbox.snapshot(ownerA, 50);
+            expect(after.pending, isFalse);
+            expect(after.local?.watched, watchedPending);
+          });
+        }
+      }
+    }
+
+    test('R22J-P2_1 合并远端成功路径：已看 pending 以 1400/已看待补报，确认后缓存才记已看', () async {
+      final snap = await outbox.snapshot(ownerA, 51);
+      await outbox.persist(ownerA, progressOf(51, 1296, watched: true));
+      progressApi.errorsByEpisode[51] = DioException(
+        requestOptions: RequestOptions(path: '/api/progress/51'),
+        type: DioExceptionType.connectionTimeout,
+      );
+      expect(await outbox.flushEpisode(ownerA, 51), isFalse);
+      final requestOrder = outbox.reserveWriteOrder();
+      expect(
+        await outbox.acceptRemote(
+          ownerA,
+          const EpisodeProgress(
+            episodeId: 51,
+            position: 1400,
+            watched: false,
+            updatedAt: '2026-01-01T00:00:00Z',
+          ),
+          snap.revision,
+          requestOrder: requestOrder,
+          tolerateOlderWrites: true,
+        ),
+        isTrue,
+      );
+      final merged = await outbox.snapshot(ownerA, 51);
+      expect(merged.pending, isTrue);
+      expect(merged.local?.position, 1400);
+      expect(merged.local?.watched, isTrue);
+      expect(rawStore('fan_web_resume_v1')['http://a|1|51']['position'], 1400);
+      // 已看尚未获服务端确认：确认缓存不提前记已看。
+      expect(
+        rawStore('fan_web_resume_v1')['http://a|1|51']['watched'],
+        isFalse,
+      );
+      progressApi.errorsByEpisode.remove(51);
+      progressApi.reports.clear();
+      expect(await outbox.flushEpisode(ownerA, 51), isTrue);
+      expect(progressApi.reports.single, (51, 1400, true, 'token'));
+      final after = await outbox.snapshot(ownerA, 51);
+      expect(after.pending, isFalse);
+      expect(after.local?.position, 1400);
+      expect(after.local?.watched, isTrue);
+    });
+
+    test('R22J-P2_1 合并远端成功路径：未看较早 pending 被远端 1400 取代后清除', () async {
+      final snap = await outbox.snapshot(ownerA, 52);
+      await outbox.persist(ownerA, progressOf(52, 1296));
+      progressApi.errorsByEpisode[52] = DioException(
+        requestOptions: RequestOptions(path: '/api/progress/52'),
+        type: DioExceptionType.connectionTimeout,
+      );
+      expect(await outbox.flushEpisode(ownerA, 52), isFalse);
+      final requestOrder = outbox.reserveWriteOrder();
+      expect(
+        await outbox.acceptRemote(
+          ownerA,
+          const EpisodeProgress(
+            episodeId: 52,
+            position: 1400,
+            watched: false,
+            updatedAt: '2026-01-01T00:00:00Z',
+          ),
+          snap.revision,
+          requestOrder: requestOrder,
+          tolerateOlderWrites: true,
+        ),
+        isTrue,
+      );
+      final merged = await outbox.snapshot(ownerA, 52);
+      expect(merged.pending, isFalse);
+      expect(merged.local?.position, 1400);
+      expect(merged.local?.watched, isFalse);
+    });
+
     test('确认缓存每用户每服最多 500 集，待发记录不因上限淘汰', () async {
       final resume = <String, dynamic>{};
       for (var id = 1; id <= 500; id++) {
@@ -1291,4 +1438,42 @@ class _RecordingProgressApi extends ProgressApi {
       activeReports--;
     }
   }
+}
+
+/// R22J-P2_1：armed 后指定键自第 [nth] 次 setString 起返回 false 或抛错（之前的写入正常）。
+class _ArmedPreferences implements SharedPreferences {
+  _ArmedPreferences(this._inner);
+
+  final SharedPreferences _inner;
+  String? _failingKey;
+  int _failFrom = 0;
+  int _count = 0;
+  _FailMode _mode = _FailMode.returnFalse;
+
+  void arm(String key, int nth, _FailMode mode) {
+    _failingKey = key;
+    _failFrom = nth;
+    _count = 0;
+    _mode = mode;
+  }
+
+  @override
+  String? getString(String key) => _inner.getString(key);
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (key == _failingKey && ++_count >= _failFrom) {
+      if (_mode == _FailMode.throwError) {
+        throw Exception('磁盘已满');
+      }
+      return false;
+    }
+    return _inner.setString(key, value);
+  }
+
+  @override
+  Future<bool> remove(String key) => _inner.remove(key);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
