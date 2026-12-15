@@ -301,13 +301,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// [ProgressOutbox.persistIfNoNewer] 在同一存储操作内核对：其后同身份同集已有更新
   /// 进度落盘（如重开同集的新会话已保存）则放弃补写。
   bool _remoteResumeInFlight = false;
-  ({
-    ProgressOutbox outbox,
-    SessionStamp stamp,
-    PendingProgress record,
-    int order,
-  })?
-  _heldProgress;
+  _HeldProgress? _heldProgress;
 
   /// 发件箱最终裁决（R22F-P1_1）：本会话写入者标识与自动保存起点版本。起点在确定起播位置时
   /// 登记，主动 seek 成功时推进；其后其他来源产生的领先断点不被自动播放进度回退。
@@ -759,11 +753,23 @@ class PlayerNotifier extends Notifier<PlayerState> {
       // position=0 哨兵由发件箱保留已有断点。
       record = _watchedOnly(record);
     }
+    _persistHeld(held, record, sinceRevision: revision);
+  }
+
+  /// 主动 seek 结束在途协调时：暂存位置作废，只合并已看补报（不读 state/ref）。
+  void _persistHeldWatched(_HeldProgress held) =>
+      _persistHeld(held, _watchedOnly(held.record));
+
+  void _persistHeld(
+    _HeldProgress held,
+    PendingProgress record, {
+    int? sinceRevision,
+  }) {
     final persisted = held.outbox.persistIfNoNewer(
       held.stamp,
       record,
       held.order,
-      sinceRevision: revision,
+      sinceRevision: sinceRevision,
       writer: _writerToken,
     );
     unawaited(
@@ -1517,7 +1523,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _lateRemoteFloor = null;
       _seekSuccessSeq++;
       _remoteResumeInFlight = false;
+      // 暂存位置作废，但已达到的已看照常合并补报（R22I-P2_1）：position=0 哨兵保留已有断点，
+      // 随后回看位置的保存再与之合并。
+      final held = _heldProgress;
       _heldProgress = null;
+      if (held != null && held.record.watched) {
+        _persistHeldWatched(held);
+      }
       // 主动 seek 成功：推进自动保存起点，此后允许保存低于既有断点的回看位置。
       if (_writeBase != null) {
         final outbox = ref.read(progressOutboxProvider);
@@ -2041,3 +2053,11 @@ Duration _clampDuration(Duration value, Duration duration) {
   }
   return value;
 }
+
+/// 远端断点在途时暂存的自动进度：所属发件箱、身份、记录与暂存时取得的写入次序。
+typedef _HeldProgress = ({
+  ProgressOutbox outbox,
+  SessionStamp stamp,
+  PendingProgress record,
+  int order,
+});

@@ -254,6 +254,7 @@ void main() {
   _r22fTests();
   _r22gTests();
   _r22hTests();
+  _r22iTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -4922,5 +4923,189 @@ void _r22hTests() {
       expect(tester.takeException(), isNull);
       await harness.unmount();
     });
+  });
+}
+
+/// R22I-P2_2 共用：本地缓存 [start]、远端在途（gate1）时播到 [exitAt] 退出（暂存），立即重开
+/// 同集，新请求同样超时（gate2）从 [start] 起播。返回两个 gate。
+Future<(_RouteHarness, _ScriptedProgressApi, Completer<void>, Completer<void>)>
+_r22iExitReopen(WidgetTester tester, int start, int exitAt) async {
+  final progress = _ScriptedProgressApi()..progressGate = Completer<void>();
+  final natives = _Natives(
+    animeApi: _pickerAnimeApi(),
+    progressApi: progress,
+    downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+    initialPrefs: {
+      'fan_web_resume_v1': _progressStoreJson({100: (start, false)}),
+    },
+  );
+  final harness = await _mountWatchRoute(
+    tester,
+    natives: natives,
+    expectPlaying: false,
+  );
+  final config = _routeConfig(100, episodeNumber: 1);
+  final first = natives.players.single;
+  await _elapse(tester, const Duration(milliseconds: 900));
+  expect(first.opened.single.start, Duration(seconds: start));
+  first.durationController.add(const Duration(minutes: 24));
+  first.setPosition(Duration(seconds: start));
+  await _settleIo(tester);
+  expect(harness.stateOf(config).isRestoring, isFalse);
+  final firstGate = progress.progressGate!;
+  first.setPosition(Duration(seconds: exitAt));
+  await _settleIo(tester, 2);
+  await tester.tap(find.byTooltip('退出播放器'));
+  await _settleIo(tester, 60);
+  expect(find.byType(PlayerScreen), findsNothing);
+  // 暂存未落盘：缓存仍为起播断点，无上报。
+  expect(progress.reports.where((c) => c.episodeId == 100), isEmpty);
+  expect(_resumeRecords(natives).single['position'], start);
+
+  final secondGate = Completer<void>();
+  progress.progressGate = secondGate;
+  await tester.tap(find.byKey(const Key('open-player')));
+  await _settleIo(tester, 20);
+  expect(natives.players, hasLength(2));
+  final second = natives.players.last;
+  await _elapse(tester, const Duration(milliseconds: 900));
+  expect(second.opened.single.start, Duration(seconds: start));
+  second.durationController.add(const Duration(minutes: 24));
+  second.setPosition(Duration(seconds: start));
+  await _settleIo(tester);
+  progress.remotePositions[100] = 1400;
+  return (harness, progress, firstGate, secondGate);
+}
+
+/// 上报序列：存在 watched=true，且最后一次上报为 ([position], true)；无低于 [floor] 的正位置上报。
+void _r22iExpectReports(
+  _ScriptedProgressApi progress, {
+  required int position,
+  required int floor,
+}) {
+  final positives = progress.reports
+      .where((c) => c.episodeId == 100 && c.position > 0)
+      .toList();
+  expect(positives.where((c) => c.watched), isNotEmpty);
+  expect(positives.where((c) => c.position < floor), isEmpty);
+  expect((positives.last.position, positives.last.watched), (position, true));
+}
+
+void _r22iTests() {
+  group('R22I-P2_1 达到已看阈值后立即回拖不丢已看', () {
+    testWidgets('R22I-P2_1 远端返回前：1296 暂停后回拖 600 再退出，最终 600 且已看', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22ePause(tester, harness, notifier, 1296);
+      await notifier.seek(const Duration(seconds: 600));
+      await _settleIo(tester, 2);
+      harness.natives.players.single.setPosition(const Duration(seconds: 600));
+      await _settleIo(tester, 2);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(find.byType(PlayerScreen), findsNothing);
+      await _r22hReleaseRemote(tester, progress);
+      _r22iExpectReports(progress, position: 600, floor: 600);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      final cached = _resumeRecords(harness.natives).single;
+      expect(cached['position'], 600);
+      expect(cached['watched'], isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22I-P2_1 远端返回后：1296 暂停后回拖 600 再退出，最终 600 且已看', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22hReleaseRemote(tester, progress);
+      await _r22ePause(tester, harness, notifier, 1296);
+      await notifier.seek(const Duration(seconds: 600));
+      await _settleIo(tester, 2);
+      harness.natives.players.single.setPosition(const Duration(seconds: 600));
+      await _settleIo(tester, 2);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(find.byType(PlayerScreen), findsNothing);
+      _r22iExpectReports(progress, position: 600, floor: 600);
+      expect(_outboxRecords(harness.natives), isEmpty);
+      final cached = _resumeRecords(harness.natives).single;
+      expect(cached['position'], 600);
+      expect(cached['watched'], isTrue);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22I-P2_1 阈值前 1295 暂停后回拖 600 再退出（远端返回前）：600 且未看，无已看上报', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22hStart1290(tester);
+      await _r22ePause(tester, harness, notifier, 1295);
+      await notifier.seek(const Duration(seconds: 600));
+      await _settleIo(tester, 2);
+      harness.natives.players.single.setPosition(const Duration(seconds: 600));
+      await _settleIo(tester, 2);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      await _r22hReleaseRemote(tester, progress);
+      expect(
+        progress.reports.where((c) => c.episodeId == 100 && c.watched),
+        isEmpty,
+      );
+      expect(_r22cReportedPositions(progress).last, 600);
+      final cached = _resumeRecords(harness.natives).single;
+      expect(cached['position'], 600);
+      expect(cached['watched'], isFalse);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+  });
+
+  group('R22I-P2_2 达到已看阈值后退出并立即重开不丢已看', () {
+    for (final newFirst in [true, false]) {
+      final order = newFirst ? '新请求先返回' : '旧请求先返回';
+      testWidgets(
+        'R22I-P2_2 1295 起播到 1296 退出重开，$order：最终 1400 且已看、上报 1400/已看',
+        (tester) async {
+          final (harness, progress, firstGate, secondGate) =
+              await _r22iExitReopen(tester, 1295, 1296);
+          final gates = newFirst
+              ? [secondGate, firstGate]
+              : [firstGate, secondGate];
+          for (final gate in gates) {
+            _r22eRelease(progress, gate, 1400);
+            await _settleIo(tester, 30);
+          }
+          _r22iExpectReports(progress, position: 1400, floor: 1400);
+          expect(_outboxRecords(harness.natives), isEmpty);
+          final cached = _resumeRecords(harness.natives).single;
+          expect(cached['position'], 1400);
+          expect(cached['watched'], isTrue);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+
+      testWidgets('R22I-P2_2 阈值前 1290 起播到 1295 退出重开，$order：1400 且未看、无上报', (
+        tester,
+      ) async {
+        final (harness, progress, firstGate, secondGate) =
+            await _r22iExitReopen(tester, 1290, 1295);
+        final gates = newFirst
+            ? [secondGate, firstGate]
+            : [firstGate, secondGate];
+        for (final gate in gates) {
+          _r22eRelease(progress, gate, 1400);
+          await _settleIo(tester, 30);
+        }
+        expect(progress.reports.where((c) => c.episodeId == 100), isEmpty);
+        final cached = _resumeRecords(harness.natives).single;
+        expect(cached['position'], 1400);
+        expect(cached['watched'], isFalse);
+        expect(tester.takeException(), isNull);
+        await harness.unmount();
+      });
+    }
   });
 }

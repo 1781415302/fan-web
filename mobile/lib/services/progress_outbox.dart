@@ -161,7 +161,8 @@ class ProgressOutbox {
   int reserveWriteOrder() => ++_writeOrder;
 
   /// 条件补写：在同一存储链操作内先核对同身份同集自 [order] 之后是否已有更新的 persist
-  /// 落盘；有则放弃（返回 false，不落盘、调用方不得补报），否则按 [persist] 写入。
+  /// 落盘；有则放弃位置（非已看返回 false，不落盘、调用方不得补报；watched=true 时保留当前
+  /// 有效断点，只合并已看后落盘补报），否则按 [persist] 写入。
   ///
   /// [sinceRevision]（暂存所属会话的快照版本）：同一操作内重读当前有效断点（pending 优先，
   /// 否则确认缓存）；快照后该集已有变动且有效断点领先暂存位置（如其他会话迟到的远端断点
@@ -224,7 +225,8 @@ class ProgressOutbox {
       }
       final key = record.identityKey;
       final newest = _persistedOrders[key] ?? 0;
-      if (onlyIfNoNewer && newest > order) {
+      final superseded = onlyIfNoNewer && newest > order;
+      if (superseded && !record.watched) {
         // 暂存之后同身份同集已有更新的进度落盘：旧暂存不得覆盖。
         return false;
       }
@@ -234,6 +236,16 @@ class ProgressOutbox {
       // 位置裁决与已看合并分离（R22G-P2_1）：受保护的领先断点只阻止位置回退；
       // 携带 watched=true 的写入（如自动达到 90%）保留领先位置，仅合并已看。
       int? keptPosition;
+      if (superseded) {
+        // 已被更新进度取代的已看暂存：位置作废，保留当前有效断点，只合并已看（R22I-P2_2）。
+        final current = _firstPositive([
+          existing?.position,
+          confirmed?.position,
+        ]);
+        if (current > 0) {
+          keptPosition = current;
+        }
+      }
       if (sinceRevision != null && (_revisions[key] ?? 0) != sinceRevision) {
         final effective = existing?.position ?? confirmed?.position;
         if (effective != null && effective > record.position) {
@@ -449,12 +461,15 @@ class ProgressOutbox {
           }
         }
         var droppedPending = false;
+        var droppedWatched = false;
         if (pending.containsKey(key)) {
           if (!changed) {
             return false;
           }
           // 快照时无 pending：它由早于本查询的写入（旧会话补写）留下，由本查询结果取代。
+          // 位置被取代，但其已看并入结果（R22I-P2_2）。
           droppedPending = true;
+          droppedWatched = pending[key]!.watched;
           pending.remove(key);
           await _writeStore(_storageKey, pending);
           _pendingOrders.remove(key);
@@ -465,7 +480,10 @@ class ProgressOutbox {
         final position = progress.position > 0
             ? progress.position
             : (current?.position ?? 0);
-        final watched = progress.watched || (current?.watched ?? false);
+        final watched =
+            progress.watched || (current?.watched ?? false) || droppedWatched;
+        // 被丢弃 pending 的已看尚未被远端确认：与重新上报相同，以本查询次序写 pending 补报。
+        final reportWatched = droppedWatched && !progress.watched;
         // 有效断点位置由远端结果决定（丢弃了较早 pending 或改变了缓存位置）：来源记为远端。
         final remoteSourced = droppedPending || current?.position != position;
         if (current == null ||
@@ -487,7 +505,7 @@ class ProgressOutbox {
             _persistedOrders[key] = requestOrder;
           }
         }
-        if (reassert && position > 0) {
+        if ((reassert || reportWatched) && position > 0) {
           // 以本查询次序写 pending，由调用方随后触发的补报重新上报远端位置。
           final again = _readStore(_storageKey);
           again[key] = PendingProgress(

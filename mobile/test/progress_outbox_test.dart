@@ -1003,6 +1003,110 @@ void main() {
       expect(after.local?.watched, isFalse);
     });
 
+    test('R22I-P2_2 暂存补写已被更新次序取代：watched=true 只合并已看、保留新位置', () async {
+      final order = outbox.reserveWriteOrder();
+      final snap = await outbox.snapshot(ownerA, 40);
+      final requestOrder = outbox.reserveWriteOrder();
+      const remote = EpisodeProgress(
+        episodeId: 40,
+        position: 1400,
+        watched: false,
+        updatedAt: '2026-01-01T00:00:00Z',
+      );
+      expect(
+        await outbox.acceptRemote(
+          ownerA,
+          remote,
+          snap.revision,
+          requestOrder: requestOrder,
+        ),
+        isTrue,
+      );
+      expect(
+        await outbox.persistIfNoNewer(
+          ownerA,
+          progressOf(40, 1296, watched: true),
+          order,
+          sinceRevision: snap.revision,
+          writer: 2,
+        ),
+        isTrue,
+      );
+      final after = await outbox.snapshot(ownerA, 40);
+      expect(after.pending, isTrue);
+      expect(after.local?.position, 1400);
+      expect(after.local?.watched, isTrue);
+
+      // 非已看的被取代暂存仍整体放弃。
+      final order2 = outbox.reserveWriteOrder();
+      final snap2 = await outbox.snapshot(ownerA, 41);
+      final requestOrder2 = outbox.reserveWriteOrder();
+      expect(
+        await outbox.acceptRemote(
+          ownerA,
+          const EpisodeProgress(
+            episodeId: 41,
+            position: 1400,
+            watched: false,
+            updatedAt: '2026-01-01T00:00:00Z',
+          ),
+          snap2.revision,
+          requestOrder: requestOrder2,
+        ),
+        isTrue,
+      );
+      expect(
+        await outbox.persistIfNoNewer(
+          ownerA,
+          progressOf(41, 1295),
+          order2,
+          sinceRevision: snap2.revision,
+          writer: 2,
+        ),
+        isFalse,
+      );
+      final after2 = await outbox.snapshot(ownerA, 41);
+      expect(after2.pending, isFalse);
+      expect(after2.local?.position, 1400);
+      expect(after2.local?.watched, isFalse);
+    });
+
+    test('R22I-P2_2 容忍分支丢弃较早 pending：其 watched=true 并入远端结果并待补报', () async {
+      final snap = await outbox.snapshot(ownerA, 42);
+      final order = outbox.reserveWriteOrder();
+      expect(
+        await outbox.persistIfNoNewer(
+          ownerA,
+          progressOf(42, 1400, watched: true),
+          order,
+          sinceRevision: snap.revision,
+          writer: 2,
+        ),
+        isTrue,
+      );
+      final requestOrder = outbox.reserveWriteOrder();
+      expect(
+        await outbox.acceptRemote(
+          ownerA,
+          const EpisodeProgress(
+            episodeId: 42,
+            position: 1400,
+            watched: false,
+            updatedAt: '2026-01-01T00:00:00Z',
+          ),
+          snap.revision,
+          requestOrder: requestOrder,
+          tolerateOlderWrites: true,
+        ),
+        isTrue,
+      );
+      final after = await outbox.snapshot(ownerA, 42);
+      expect(after.local?.position, 1400);
+      expect(after.local?.watched, isTrue);
+      // 已看尚未上报：保留待发记录以补报 watched=true。
+      expect(after.pending, isTrue);
+    });
+
     test('确认缓存每用户每服最多 500 集，待发记录不因上限淘汰', () async {
       final resume = <String, dynamic>{};
       for (var id = 1; id <= 500; id++) {
