@@ -251,6 +251,7 @@ void main() {
   _r22cTests();
   _r22dTests();
   _r22eTests();
+  _r22fTests();
 }
 
 // ── 生产 Notifier / PlayerScreen 接线层测试：轻量原生替身，不加载 libmpv ──
@@ -4397,6 +4398,181 @@ void _r22eTests() {
       expect(_r22cReportedPositions(progress).toList(), [50]);
       expect(_outboxRecords(harness.natives), isEmpty);
       expect(_resumeRecords(harness.natives).single['position'], 50);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+  });
+}
+
+/// R22F-P1_1 场景一：双请求均超时，第二次查询先结束（[fresh]，null 为失败），
+/// 第一次查询随后返回 720 写入确认缓存；此时第二次播放仍在 200 附近、无主动回拖。
+Future<(_RouteHarness, _ScriptedProgressApi, PlayerNotifier)> _r22fLate720(
+  WidgetTester tester,
+  int? fresh,
+) async {
+  final (harness, progress, firstGate, secondGate, notifier) =
+      await _r22eDualTimeout(tester);
+  _r22eRelease(progress, secondGate, fresh);
+  await _settleIo(tester, 30);
+  _r22eRelease(progress, firstGate, 720);
+  await _settleIo(tester, 30);
+  expect(_resumeRecords(harness.natives).single['position'], 720);
+  return (harness, progress, notifier);
+}
+
+void _r22fTests() {
+  group('R22F-P1_1 发件箱统一裁决自动保存', () {
+    for (final fresh in [null, 200, 720]) {
+      testWidgets(
+        'R22F-P1_1 场景一 新查询${fresh ?? '失败'}先结束、旧查询 720 后到：208 暂停不覆盖 720',
+        (tester) async {
+          final (harness, progress, notifier) = await _r22fLate720(
+            tester,
+            fresh,
+          );
+          await _r22ePause(tester, harness, notifier, 208);
+          expect(_r22cReportedPositions(progress), isNot(contains(208)));
+          expect(_outboxRecords(harness.natives), isEmpty);
+          expect(_resumeRecords(harness.natives).single['position'], 720);
+          expect(tester.takeException(), isNull);
+          await harness.unmount();
+        },
+      );
+    }
+
+    testWidgets('R22F-P1_1 场景一 定时器自动保存 208 不覆盖 720', (tester) async {
+      final (harness, progress, _) = await _r22fLate720(tester, null);
+      harness.natives.players.last.setPosition(const Duration(seconds: 208));
+      await _settleIo(tester, 2);
+      await _elapse(tester, const Duration(seconds: 16));
+      expect(_r22cReportedPositions(progress), isNot(contains(208)));
+      expect(_resumeRecords(harness.natives).single['position'], 720);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22F-P1_1 场景一 退出播放器末次保存 208 不覆盖 720', (tester) async {
+      final (harness, progress, _) = await _r22fLate720(tester, 200);
+      harness.natives.players.last.setPosition(const Duration(seconds: 208));
+      await _settleIo(tester, 2);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(find.byType(PlayerScreen), findsNothing);
+      expect(_r22cReportedPositions(progress), isNot(contains(208)));
+      expect(_outboxRecords(harness.natives), isEmpty);
+      expect(_resumeRecords(harness.natives).single['position'], 720);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22F-P1_1 720 落盘后主动回拖到 100：保存并上报 100，随后自动进度 110 继续保存', (
+      tester,
+    ) async {
+      final (harness, progress, notifier) = await _r22fLate720(tester, null);
+      await notifier.seek(const Duration(seconds: 100));
+      await _settleIo(tester, 2);
+      await _r22ePause(tester, harness, notifier, 100);
+      expect(_r22cReportedPositions(progress).toList(), [100]);
+      expect(_resumeRecords(harness.natives).single['position'], 100);
+      await notifier.play();
+      await _settleIo(tester, 2);
+      await _r22ePause(tester, harness, notifier, 110);
+      expect(_r22cReportedPositions(progress).toList(), [100, 110]);
+      expect(_resumeRecords(harness.natives).single['position'], 110);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets(
+      'R22F-P1_1 场景二 新查询 800ms 内直接失败而缓存已是 720：重读最新缓存从 720 起播，不上报 208',
+      (tester) async {
+        final (harness, progress, firstGate) = await _r22cExitHeld203(tester);
+        final secondGate = Completer<void>();
+        progress.progressGate = secondGate;
+        await tester.tap(find.byKey(const Key('open-player')));
+        await _settleIo(tester, 5);
+        final natives = harness.natives;
+        expect(natives.players, hasLength(2));
+        expect(progress.getCount, 2);
+        // 第一次查询返回 720 写入缓存（第二次会话快照已读，仍为 200）。
+        _r22eRelease(progress, firstGate, 720);
+        await _settleIo(tester, 5);
+        expect(_resumeRecords(natives).single['position'], 720);
+        // 第二次查询在窗口内直接失败。
+        _r22eRelease(progress, secondGate, null);
+        await _settleIo(tester, 20);
+        final config = _routeConfig(100, episodeNumber: 1);
+        final player = natives.players.last;
+        expect(player.opened.single.start, const Duration(seconds: 720));
+        player.durationController.add(const Duration(minutes: 24));
+        player.setPosition(const Duration(seconds: 720));
+        await _settleIo(tester);
+        expect(harness.stateOf(config).isRestoring, isFalse);
+        final notifier = harness.container.read(
+          playerProvider(config).notifier,
+        );
+        await _r22ePause(tester, harness, notifier, 724);
+        expect(_r22cReportedPositions(progress).toList(), [724]);
+        expect(_resumeRecords(natives).single['position'], 724);
+        expect(tester.takeException(), isNull);
+        await harness.unmount();
+      },
+    );
+
+    testWidgets('R22F-P1_1 正常离线续播：远端直接失败，从缓存 200 起播，210 暂停照常保存上报', (
+      tester,
+    ) async {
+      final progress = _ScriptedProgressApi()
+        ..progressError = StateError('offline');
+      final natives = _Natives(
+        animeApi: _pickerAnimeApi(),
+        progressApi: progress,
+        downloads: () => _LocalDownloadNotifier({100: '/dl/100.mkv'}),
+        initialPrefs: {
+          'fan_web_resume_v1': _progressStoreJson({100: (200, false)}),
+        },
+      );
+      final harness = await _mountWatchRoute(
+        tester,
+        natives: natives,
+        expectPlaying: false,
+      );
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.single;
+      await _settleIo(tester);
+      expect(player.opened.single.start, const Duration(seconds: 200));
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 200));
+      await _settleIo(tester);
+      final notifier = harness.container.read(playerProvider(config).notifier);
+      await _r22ePause(tester, harness, notifier, 210);
+      expect(_r22cReportedPositions(progress).toList(), [210]);
+      expect(_resumeRecords(natives).single['position'], 210);
+      expect(tester.takeException(), isNull);
+      await harness.unmount();
+    });
+
+    testWidgets('R22F-P1_1 720 已缓存后全新打开：从 720 起播，730 暂停照常保存上报', (tester) async {
+      final (harness, progress, _) = await _r22fLate720(tester, null);
+      await tester.tap(find.byTooltip('退出播放器'));
+      await _settleIo(tester, 60);
+      expect(find.byType(PlayerScreen), findsNothing);
+      progress.progressGate = null;
+      progress.progressError = StateError('offline');
+      await tester.tap(find.byKey(const Key('open-player')));
+      await _settleIo(tester, 20);
+      final natives = harness.natives;
+      expect(natives.players, hasLength(3));
+      final config = _routeConfig(100, episodeNumber: 1);
+      final player = natives.players.last;
+      expect(player.opened.single.start, const Duration(seconds: 720));
+      player.durationController.add(const Duration(minutes: 24));
+      player.setPosition(const Duration(seconds: 720));
+      await _settleIo(tester);
+      final notifier = harness.container.read(playerProvider(config).notifier);
+      await _r22ePause(tester, harness, notifier, 730);
+      expect(_r22cReportedPositions(progress), contains(730));
+      expect(_resumeRecords(natives).single['position'], 730);
       expect(tester.takeException(), isNull);
       await harness.unmount();
     });

@@ -103,6 +103,11 @@ class ProgressOutbox {
   /// 按身份键记录当前 pending 由哪次 persist（写入次序）写入，确认时沿用该次序。
   final Map<String, int> _pendingOrders = <String, int>{};
 
+  /// 按身份键记录产生当前有效断点位置的来源：写入者标识（persist 传入的会话标识；远端结果
+  /// 与未标识写入为 0）及其写入后的版本号，供自动保存的最终裁决区分"其他来源的新断点"。
+  final Map<String, ({int writer, int revision})> _positionSources =
+      <String, ({int writer, int revision})>{};
+
   /// 按身份键记录最近一次 [_confirmSent] 确认后的版本号，以及正在发送中的键：
   /// 供 [acceptRemote] 容忍分支判断被取代的较早写入是否已（或正在）上报到服务端。
   final Map<String, int> _confirmedRevisions = <String, int>{};
@@ -122,8 +127,29 @@ class ProgressOutbox {
   /// 签发严格递增的 UTC 时间戳（至少比旧值晚 1 微秒），忽略 record.updatedAt。
   /// 内容与已有待发记录相同时视为合并，不重写。只负责落盘，补报由调用方随后
   /// 异步调用 [flushEpisode]。
-  Future<bool> persist(SessionStamp owner, PendingProgress record) =>
-      _persistOrdered(owner, record, ++_writeOrder, onlyIfNoNewer: false);
+  ///
+  /// 播放器自动保存（R22F-P1_1，最终写入裁决）：传入本会话写入者标识 [writer] 与起点版本
+  /// [autoBase]（会话确定起播位置时、或其后最近一次主动 seek 成功时的版本）。同一存储操作内
+  /// 重读有效断点（pending 优先，否则确认缓存）：非已看的自动写低于该断点、且该断点由其他
+  /// 来源（其他会话的写入或远端结果）在 [autoBase] 之后产生时拒绝写入，返回 true（无需写入，
+  /// 不落盘、补报无新记录可发）。本会话自己的写入与 [autoBase] 之前已存在的断点不阻止写入。
+  Future<bool> persist(
+    SessionStamp owner,
+    PendingProgress record, {
+    int? writer,
+    int? autoBase,
+  }) => _persistOrdered(
+    owner,
+    record,
+    ++_writeOrder,
+    onlyIfNoNewer: false,
+    writer: writer,
+    autoBase: autoBase,
+  );
+
+  /// 本集当前版本号（同步读取，供播放器登记自动保存起点版本）。
+  int revisionOf(String serverUrl, int userId, int episodeId) =>
+      _revisions['$serverUrl|$userId|$episodeId'] ?? 0;
 
   /// 同步签发一个写入次序：暂存（不落盘）的自动进度在暂存时取号，记录其原始写入顺序。
   int reserveWriteOrder() => ++_writeOrder;
@@ -139,12 +165,14 @@ class ProgressOutbox {
     PendingProgress record,
     int order, {
     int? sinceRevision,
+    int? writer,
   }) => _persistOrdered(
     owner,
     record,
     order,
     onlyIfNoNewer: true,
     sinceRevision: sinceRevision,
+    writer: writer,
   );
 
   /// 快照后该集若已有变动，返回当前有效断点（pending 优先，否则确认缓存）；未变动、无记录、
@@ -176,6 +204,8 @@ class ProgressOutbox {
     int order, {
     required bool onlyIfNoNewer,
     int? sinceRevision,
+    int? writer,
+    int? autoBase,
   }) {
     if (!_belongsTo(owner, record) || record.position < 0 || !_owns(owner)) {
       return Future<bool>.value(false);
@@ -199,6 +229,18 @@ class ProgressOutbox {
         if (effective != null && effective > record.position) {
           // 快照后其他来源写入的领先断点：暂存不得回退它。
           return false;
+        }
+      }
+      if (autoBase != null && !record.watched) {
+        final effective = existing?.position ?? confirmed?.position;
+        final source = _positionSources[key];
+        if (effective != null &&
+            effective > record.position &&
+            source != null &&
+            source.writer != writer &&
+            source.revision > autoBase) {
+          // 起点之后其他来源产生的领先断点：自动播放进度不得回退它（主动 seek 会推进起点）。
+          return true;
         }
       }
       final position = record.position > 0
@@ -233,6 +275,7 @@ class ProgressOutbox {
       }
       await _writeStore(_storageKey, pending);
       _touch(key, order: order);
+      _markSource(key, writer);
       _pendingOrders[key] = order;
       _persistedOrders[key] = order > newest ? order : newest;
       return true;
@@ -329,6 +372,9 @@ class ProgressOutbox {
     });
   }
 
+  /// [writer]：远端结果的来源标识，缺省 0（视为其他来源，对任何会话的自动保存都是领先断点）；
+  /// 发起会话在请求后已主动 seek 时传本会话标识，不阻止该会话的回看保存。
+  ///
   /// 存储链内 CAS 接受远端进度：版本不同、有 pending、身份变化均 false（契约 4.9）。
   /// true 时已更新确认缓存（已看取并集，远端 0 不清本地正断点），允许调用方使用该响应。
   ///
@@ -346,6 +392,7 @@ class ProgressOutbox {
     int revision, {
     int? requestOrder,
     bool tolerateOlderWrites = false,
+    int? writer,
   }) {
     if (progress.episodeId <= 0 || !_owns(owner)) {
       return Future<bool>.value(false);
@@ -379,11 +426,13 @@ class ProgressOutbox {
             return false;
           }
         }
+        var droppedPending = false;
         if (pending.containsKey(key)) {
           if (!changed) {
             return false;
           }
           // 快照时无 pending：它由早于本查询的写入（旧会话补写）留下，由本查询结果取代。
+          droppedPending = true;
           pending.remove(key);
           await _writeStore(_storageKey, pending);
           _pendingOrders.remove(key);
@@ -395,6 +444,8 @@ class ProgressOutbox {
             ? progress.position
             : (current?.position ?? 0);
         final watched = progress.watched || (current?.watched ?? false);
+        // 有效断点位置由远端结果决定（丢弃了较早 pending 或改变了缓存位置）：来源记为远端。
+        final remoteSourced = droppedPending || current?.position != position;
         if (current == null ||
             current.position != position ||
             current.watched != watched) {
@@ -429,6 +480,9 @@ class ProgressOutbox {
           _pendingOrders[key] = requestOrder!;
           _touch(key, order: requestOrder);
         }
+        if (remoteSourced || reassert) {
+          _markSource(key, writer);
+        }
         return true;
       } on StateError {
         // 本地存储不可读或写入失败：不能宣称已更新缓存。
@@ -460,6 +514,7 @@ class ProgressOutbox {
       all[record.identityKey] = merged;
       await _writeStore(_storageKey, all);
       _touch(record.identityKey);
+      _markSource(record.identityKey, null);
     } on StateError {
       // 旧入口保持不抛：整份不可解析时禁止空写覆盖，写入失败保留原内容。
     }
@@ -753,6 +808,13 @@ class ProgressOutbox {
 
   static String _keyOf(SessionStamp owner, int episodeId) =>
       '${owner.serverUrl}|${owner.userId}|$episodeId';
+
+  void _markSource(String key, int? writer) {
+    _positionSources[key] = (
+      writer: writer ?? 0,
+      revision: _revisions[key] ?? 0,
+    );
+  }
 
   /// 版本号递增；[order] 为该变动的写入次序，缺省视为不带次序的变动。
   void _touch(String key, {int? order}) {

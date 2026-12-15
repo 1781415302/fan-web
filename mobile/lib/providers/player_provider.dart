@@ -309,6 +309,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
   })?
   _heldProgress;
 
+  /// 发件箱最终裁决（R22F-P1_1）：本会话写入者标识与自动保存起点版本。起点在确定起播位置时
+  /// 登记，主动 seek 成功时推进；其后其他来源产生的领先断点不被自动播放进度回退。
+  int? _writerToken;
+  int? _writeBase;
+
   /// 用户主动 seek 成功次数；迟到远端断点只在请求发出后没有成功 seek 时才保护
   /// （失败的 seek 不算用户已调整进度）。
   int _seekSuccessSeq = 0;
@@ -409,6 +414,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
     final episodeId = config.episodeId;
     final outbox = ref.read(progressOutboxProvider);
+    // 本会话写入者标识（发件箱最终裁决区分来源，R22F-P1_1）。
+    _writerToken ??= outbox.reserveWriteOrder();
     final downloads = ref.read(downloadProvider.notifier);
     final degraded = authState.isSessionDegraded;
 
@@ -474,6 +481,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
       }
     }
 
+    // 起播位置已确定：此前已存在的断点视为本会话起点，之后其他来源的领先断点受保护。
+    _writeBase = outbox.revisionOf(config.serverUrl, config.userId, episodeId);
     _savedPosition = position < 0 ? 0 : position;
     _setState(
       state.copyWith(
@@ -603,10 +612,11 @@ class PlayerNotifier extends Notifier<PlayerState> {
           },
         ),
       );
-      return null;
+      // 超时回本地：在存储链内重读最新缓存，而非沿用初始化快照（R22F-P1_1）。
+      return _rereadLocal(outbox, stamp, episodeId);
     } catch (_) {
-      // 进度查询失败时回缓存，避免一次接口异常阻塞播放。
-      return null;
+      // 进度查询失败时回本地，避免一次接口异常阻塞播放；同样重读最新缓存（R22F-P1_1）。
+      return _rereadLocal(outbox, stamp, episodeId);
     }
     if (!_initStillValid()) {
       return null;
@@ -641,14 +651,36 @@ class PlayerNotifier extends Notifier<PlayerState> {
     );
   }
 
+  /// 远端不可用时重读本地最新断点（pending 优先，否则确认缓存）；只有确认缓存的已看算数。
+  /// 会话失效或存储不可读返回 null（调用方沿用初始化快照）。
+  Future<({int position, bool watched})?> _rereadLocal(
+    ProgressOutbox outbox,
+    SessionStamp stamp,
+    int episodeId,
+  ) async {
+    if (!_initStillValid()) {
+      return null;
+    }
+    final reread = await _readSnapshot(outbox, stamp, episodeId);
+    if (reread == null) {
+      return null;
+    }
+    final local = reread.local;
+    return (
+      position: local != null && local.position > 0 ? local.position : 0,
+      watched: !reread.pending && (local?.watched ?? false),
+    );
+  }
+
   Future<bool> _acceptRemote(
     ProgressOutbox outbox,
     SessionStamp stamp,
     EpisodeProgress remote,
     int revision,
     int requestOrder,
-    bool tolerateOlder,
-  ) async {
+    bool tolerateOlder, {
+    int? writer,
+  }) async {
     final bool accepted;
     try {
       accepted = await outbox.acceptRemote(
@@ -657,6 +689,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
         revision,
         requestOrder: requestOrder,
         tolerateOlderWrites: tolerateOlder,
+        writer: writer,
       );
     } catch (_) {
       return false;
@@ -687,6 +720,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
       revision,
       requestOrder,
       tolerateOlder,
+      // 请求发出后本会话已主动 seek 成功：迟到结果不作为本会话的领先断点（与 R22-1 一致）。
+      writer: _seekSuccessSeq == seekSeq ? null : _writerToken,
     );
     _settleHeldProgress(remote.position, revision);
     // 远端被拒时不以其位置为准：另按存储链内重读的有效断点登记保护（R22E-P1_1）。
@@ -718,6 +753,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       held.record,
       held.order,
       sinceRevision: revision,
+      writer: _writerToken,
     );
     unawaited(
       persisted.then<void>((ok) {
@@ -1471,6 +1507,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
       _seekSuccessSeq++;
       _remoteResumeInFlight = false;
       _heldProgress = null;
+      // 主动 seek 成功：推进自动保存起点，此后允许保存低于既有断点的回看位置。
+      if (_writeBase != null) {
+        _writeBase = ref
+            .read(progressOutboxProvider)
+            .revisionOf(config.serverUrl, config.userId, config.episodeId);
+      }
       _setState(state.copyWith(position: target, isCompleted: false));
     } catch (_) {
       if (_disposed || _disposing) {
@@ -1759,7 +1801,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
     }
     // 实际写入晚于任何暂存，暂存作废。
     _heldProgress = null;
-    final persisted = outbox.persist(stamp, record);
+    final persisted = outbox.persist(
+      stamp,
+      record,
+      writer: _writerToken,
+      autoBase: _writeBase,
+    );
     // 先完成持久化再异步启动补报；长寿命发件箱继续发送，不读失效 ref。
     unawaited(
       persisted.then<void>((ok) {
