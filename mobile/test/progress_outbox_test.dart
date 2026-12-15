@@ -1254,6 +1254,164 @@ void main() {
       expect(merged.local?.watched, isFalse);
     });
 
+    // R22K-P2_1：pending 203（首次上报失败）+ 远端 720（未看）经容忍分支合并；按写入内容注入
+    // 存储失败：移除旧 pending 的写入、确认缓存写入、原位替换为合并值的写入。
+    const k60 = 'http://a|1|60';
+    final r22kFailures = <(String, bool Function(String, String))>[
+      (
+        '移除旧 pending',
+        (key, value) => key == 'progress_outbox_v1' && !value.contains(k60),
+      ),
+      ('写确认缓存', (key, value) => key == 'fan_web_resume_v1'),
+      (
+        '原位替换为 720',
+        (key, value) =>
+            key == 'progress_outbox_v1' &&
+            value.contains(k60) &&
+            value.contains('"position":720'),
+      ),
+    ];
+
+    Future<bool> r22kMerge(
+      _ArmedPreferences armed, {
+      required bool watched,
+      bool Function(String, String)? failWhen,
+      _FailMode mode = _FailMode.returnFalse,
+    }) async {
+      container.dispose();
+      container = buildContainer(armed);
+      outbox = container.read(progressOutboxProvider);
+      final snap = await outbox.snapshot(ownerA, 60);
+      await outbox.persist(ownerA, progressOf(60, 203, watched: watched));
+      progressApi.errorsByEpisode[60] = DioException(
+        requestOptions: RequestOptions(path: '/api/progress/60'),
+        type: DioExceptionType.connectionTimeout,
+      );
+      expect(await outbox.flushEpisode(ownerA, 60), isFalse);
+      progressApi.errorsByEpisode.remove(60);
+      progressApi.reports.clear();
+      final requestOrder = outbox.reserveWriteOrder();
+      if (failWhen != null) {
+        armed.armWhen(failWhen, mode);
+      }
+      return outbox.acceptRemote(
+        ownerA,
+        const EpisodeProgress(
+          episodeId: 60,
+          position: 720,
+          watched: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        ),
+        snap.revision,
+        requestOrder: requestOrder,
+        tolerateOlderWrites: true,
+      );
+    }
+
+    // 恢复存储并重新初始化（同一底层存储的新发件箱实例），按启动同步补报。
+    Future<void> r22kRestartAndSync() async {
+      container.dispose();
+      container = buildContainer(prefs);
+      outbox = container.read(progressOutboxProvider);
+      progressApi.reports.clear();
+      await outbox.syncAll('http://a', 1, 'token');
+    }
+
+    for (final watched in [false, true]) {
+      for (final (label, failWhen) in r22kFailures) {
+        for (final mode in _FailMode.values) {
+          test(
+            'R22K-P2_1 ${watched ? '已看' : '未看'} pending 203 合并远端 720 时$label失败'
+            '（${mode.name}）：重启后不回退到 203',
+            () async {
+              final armed = _ArmedPreferences(prefs);
+              final accepted = await r22kMerge(
+                armed,
+                watched: watched,
+                failWhen: failWhen,
+                mode: mode,
+              );
+              // 未获服务端确认的已看不得提前写成确认缓存。
+              expect(
+                rawStore('fan_web_resume_v1')[k60]?['watched'] ?? false,
+                isFalse,
+              );
+              final leftover = rawStore('progress_outbox_v1')[k60];
+              if (label == '原位替换为 720') {
+                // 首次写入即失败：远端未被接受，旧 pending 原样保留（本地胜出，可恢复）。
+                expect(accepted, isFalse);
+                expect(leftover?['position'], 203);
+                expect(leftover?['watched'], watched);
+                return;
+              }
+              if (leftover != null) {
+                // 遗留记录必须是合并后的有效进度，不得是旧的 203。
+                expect(leftover['position'], 720);
+                expect(leftover['watched'], watched);
+              } else {
+                expect(watched, isFalse);
+              }
+              await r22kRestartAndSync();
+              final positives = progressApi.reports
+                  .where((c) => c.$1 == 60)
+                  .toList();
+              expect(positives.where((c) => c.$2 < 720), isEmpty);
+              if (watched) {
+                expect(positives.map((c) => (c.$2, c.$3)).toList(), [
+                  (720, true),
+                ]);
+              }
+              final after = await outbox.snapshot(ownerA, 60);
+              expect(after.pending, isFalse);
+              expect(after.local?.position, 720);
+              expect(after.local?.watched, watched);
+            },
+          );
+        }
+      }
+    }
+
+    test('R22K-P2_1 成功路径：未看 pending 203 被远端 720 取代后清除，无补报', () async {
+      final accepted = await r22kMerge(
+        _ArmedPreferences(prefs),
+        watched: false,
+      );
+      expect(accepted, isTrue);
+      expect(rawStore('progress_outbox_v1')[k60], isNull);
+      expect(rawStore('fan_web_resume_v1')[k60]['position'], 720);
+      await r22kRestartAndSync();
+      expect(progressApi.reports.where((c) => c.$1 == 60), isEmpty);
+    });
+
+    test('R22K-P2_1 成功路径：已看 pending 203 以 720/已看待补报，确认后缓存才记已看', () async {
+      final accepted = await r22kMerge(_ArmedPreferences(prefs), watched: true);
+      expect(accepted, isTrue);
+      expect(rawStore('progress_outbox_v1')[k60]['position'], 720);
+      expect(rawStore('fan_web_resume_v1')[k60]['watched'], isFalse);
+      await r22kRestartAndSync();
+      expect(progressApi.reports.where((c) => c.$1 == 60).toList(), [
+        (60, 720, true, 'token'),
+      ]);
+      expect(rawStore('fan_web_resume_v1')[k60]['watched'], isTrue);
+    });
+
+    for (final (label, lower) in [('继续播放到 730', 730), ('主动回拖到 100', 100)]) {
+      test('R22K-P2_1 移除失败遗留合并值后$label：本地新写照常胜出并上报', () async {
+        final armed = _ArmedPreferences(prefs);
+        await r22kMerge(armed, watched: false, failWhen: r22kFailures.first.$2);
+        expect(rawStore('progress_outbox_v1')[k60]?['position'], 720);
+        armed.armWhen((_, _) => false, _FailMode.returnFalse);
+        await outbox.persist(ownerA, progressOf(60, lower));
+        await outbox.flushEpisode(ownerA, 60);
+        expect(progressApi.reports.where((c) => c.$1 == 60).map((c) => c.$2), [
+          lower,
+        ]);
+        final after = await outbox.snapshot(ownerA, 60);
+        expect(after.pending, isFalse);
+        expect(after.local?.position, lower);
+      });
+    }
+
     test('确认缓存每用户每服最多 500 集，待发记录不因上限淘汰', () async {
       final resume = <String, dynamic>{};
       for (var id = 1; id <= 500; id++) {
@@ -1457,12 +1615,21 @@ class _ArmedPreferences implements SharedPreferences {
     _mode = mode;
   }
 
+  /// R22K-P2_1：按写入内容选择失败的那一次（如"移除某集的 pending 写入"），与写入顺序无关。
+  bool Function(String key, String value)? _failWhen;
+
+  void armWhen(bool Function(String key, String value) when, _FailMode mode) {
+    _failWhen = when;
+    _mode = mode;
+  }
+
   @override
   String? getString(String key) => _inner.getString(key);
 
   @override
   Future<bool> setString(String key, String value) async {
-    if (key == _failingKey && ++_count >= _failFrom) {
+    if ((_failWhen?.call(key, value) ?? false) ||
+        (key == _failingKey && ++_count >= _failFrom)) {
       if (_mode == _FailMode.throwError) {
         throw Exception('磁盘已满');
       }

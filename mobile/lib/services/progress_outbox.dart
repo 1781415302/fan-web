@@ -473,6 +473,8 @@ class ProgressOutbox {
         }
         // 先落盘可恢复的 pending、再写确认缓存、最后才删除被取代的 pending（R22J-P2_1）：
         // 任一步存储失败都不丢失待同步记录；未获服务端确认的已看只进 pending，不写入确认缓存。
+        // 被取代的 pending 先原位替换为合并后的有效进度（R22K-P2_1）：之后任一步失败遗留的
+        // 都是合并值，重发无害，不会以旧位置回退服务端。
         final dropped = pending[key];
         if (dropped != null && !changed) {
           return false;
@@ -509,9 +511,9 @@ class ProgressOutbox {
               )
             : current;
         final repend = (reassert || reportWatched) && position > 0;
-        if (repend) {
-          // 以本查询次序原位替换 pending（单次写入，不先删后建），由调用方随后触发的补报
-          // 重新上报远端位置与已看。
+        if (repend || (droppedPending && position > 0)) {
+          // 以本查询次序原位替换 pending（单次写入，不先删后建）。需补报时由调用方随后触发的
+          // 补报重新上报远端位置与已看；无需补报时它只是待清除的合并值，清除失败时重发无害。
           pending[key] = PendingProgress(
             serverUrl: owner.serverUrl,
             userId: owner.userId,
