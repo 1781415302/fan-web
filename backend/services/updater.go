@@ -216,9 +216,51 @@ func fwuFetchReleasesPage(ctx context.Context, page int) ([]githubRelease, bool,
 		if release.TagName == "" {
 			return nil, false, fmt.Errorf("更新信息异常: 缺少版本号")
 		}
+		if err := fwuCheckReleaseShape(item); err != nil {
+			return nil, false, err
+		}
 		releases = append(releases, release)
 	}
 	return releases, fwuLinkHasNext(resp.Header.Get("Link")), nil
+}
+
+// fwuIsAbsent 字段缺失或为 JSON null。
+func fwuIsAbsent(v json.RawMessage) bool {
+	return len(v) == 0 || string(v) == "null"
+}
+
+// fwuCheckReleaseShape 补足 encoding/json 对缺失/null 字段的宽松处理（缺失或 null 会静默成零值），
+// 与移动端 _parseRelease 一致按契约 4.5 列表元素结构校验：draft、prerelease、assets 必须存在且非 null，
+// assets 每项必须为对象且 name、browser_download_url、size 非 null；body 可为 null 或缺失。字段类型错误已由 json.Unmarshal 报错。
+func fwuCheckReleaseShape(item json.RawMessage) error {
+	var shape struct {
+		Draft      json.RawMessage   `json:"draft"`
+		Prerelease json.RawMessage   `json:"prerelease"`
+		Assets     []json.RawMessage `json:"assets"`
+	}
+	if err := json.Unmarshal(item, &shape); err != nil {
+		return fmt.Errorf("解析更新信息失败: %w", err)
+	}
+	if fwuIsAbsent(shape.Draft) || fwuIsAbsent(shape.Prerelease) || shape.Assets == nil {
+		return fmt.Errorf("更新信息异常: Release 结构错误")
+	}
+	for _, raw := range shape.Assets {
+		var asset struct {
+			Name               json.RawMessage `json:"name"`
+			BrowserDownloadURL json.RawMessage `json:"browser_download_url"`
+			Size               json.RawMessage `json:"size"`
+		}
+		if fwuIsAbsent(raw) {
+			return fmt.Errorf("更新信息异常: 附件结构错误")
+		}
+		if err := json.Unmarshal(raw, &asset); err != nil {
+			return fmt.Errorf("解析更新信息失败: %w", err)
+		}
+		if fwuIsAbsent(asset.Name) || fwuIsAbsent(asset.BrowserDownloadURL) || fwuIsAbsent(asset.Size) {
+			return fmt.Errorf("更新信息异常: 附件结构错误")
+		}
+	}
+	return nil
 }
 
 // fwuFetchReleaseList 在总预算内按页读取最近至多 300 条发布。短页停止；
