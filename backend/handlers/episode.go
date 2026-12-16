@@ -343,20 +343,21 @@ func (h *EpisodeHandler) ReportProgress(c *gin.Context) {
 		utils.Error(c, utils.CodeInvalidParams, "position 必须是大于等于 0 的整数")
 		return
 	}
-	if err := database.UpsertProgress(userID, episodeID, *request.Position, request.Watched); err != nil {
+	// 进度与 Bangumi 出站任务同事务落库；存储失败整体失败，网络同步由后台单消费者完成，
+	// 请求处理不等 GET/PATCH，上游失败不影响成功响应。
+	wake, err := database.SaveReportedProgress(userID, episodeID, *request.Position, request.Watched)
+	if err != nil {
+		// FK 删除竞争：剧集在校验后被删除，重新确认不存在转 1002。
+		if _, checkErr := database.GetEpisodeByID(episodeID); errors.Is(checkErr, sql.ErrNoRows) {
+			utils.Error(c, utils.CodeNotFound, "集数不存在")
+			return
+		}
 		utils.Error(c, utils.CodeInternal, "保存播放进度失败")
 		return
 	}
 	utils.Success(c, nil)
-	if request.Watched {
-		// 派发前缓存本地指针，避免并发读 h.sync 产生数据竞态；
-		// goroutine 内 recover 防止未预期 panic 终止进程。
-		if sync := h.sync; sync != nil {
-			go func() {
-				defer func() { _ = recover() }()
-				sync.EnqueueWatched(userID, episodeID)
-			}()
-		}
+	if wake {
+		h.sync.Wake()
 	}
 }
 

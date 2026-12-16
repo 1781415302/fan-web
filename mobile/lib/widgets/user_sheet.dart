@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../api/bangumi_me_api.dart';
 import '../providers/auth_provider.dart';
@@ -16,7 +17,7 @@ const appVersion = '1.7.0';
 
 const _bangumiTokenSource = 'https://next.bgm.tv/demo/access-token';
 
-/// 显示用户底部菜单：用户名、管理员徽章、服务器地址、版本号、Bangumi 令牌、退出登录。
+/// 显示用户底部菜单：用户名、管理员徽章、服务器地址、版本号、Bangumi 令牌、我的下载、退出登录。
 Future<void> showUserSheet(BuildContext context, WidgetRef ref) async {
   final authState = ref.read(authProvider);
   final user = authState.user;
@@ -373,6 +374,23 @@ class _UserSheetBodyState extends ConsumerState<_UserSheetBody> {
             const SizedBox(height: 16),
             const Divider(),
             const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const Key('user-sheet-downloads'),
+                onPressed: () {
+                  // 先关闭 sheet，再用仍挂载的父页面上下文进入下载页。
+                  Navigator.of(widget.sheetContext).pop();
+                  final parentContext = widget.parentContext;
+                  if (parentContext.mounted) {
+                    unawaited(parentContext.pushNamed('downloads'));
+                  }
+                },
+                icon: const Icon(Icons.download_outlined),
+                label: const Text('我的下载'),
+              ),
+            ),
+            const SizedBox(height: 8),
             SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(

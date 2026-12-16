@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
 import { ApiError } from '../api'
 import { checkUpdate, performUpdate, type UpdateCheckData } from '../api/update'
@@ -10,6 +10,17 @@ const result = ref<UpdateCheckData | null>(null)
 const errorMessage = ref('')
 const successMessage = ref('')
 
+// 服务端 Check 失败时仍以 code 0 返回，错误放在 data.error；无本端发布时 latest_version 为空串。
+// 两种情况都不能渲染为“已是最新”。
+const statusLabel = computed(() => {
+  const data = result.value
+  if (!data) return ''
+  if (data.has_update) return '有新版本'
+  if (data.error) return '检查失败'
+  if (!data.latest_version) return '未找到本端发布'
+  return '已是最新'
+})
+
 async function handleCheck() {
   checking.value = true
   errorMessage.value = ''
@@ -17,6 +28,8 @@ async function handleCheck() {
   try {
     result.value = await checkUpdate()
   } catch (error: unknown) {
+    // 检查失败必须清掉旧结果，避免用户按上一次的版本信息继续点击“立即更新”。
+    result.value = null
     errorMessage.value = error instanceof ApiError ? error.message : '检查更新失败'
   } finally {
     checking.value = false
@@ -26,14 +39,24 @@ async function handleCheck() {
 async function handleUpdate() {
   if (!result.value?.has_update) return
   if (result.value.stale_old) return
-  if (!window.confirm(`确定更新到 ${result.value.latest_version} 吗？更新后服务将自动重启。`)) return
+  // 锁定用户确认的目标版本，Perform 在服务端更新锁内重新选择并比较（契约 4.5）。
+  const expectedVersion = result.value.latest_version
+  if (!expectedVersion) return
+  if (!window.confirm(`确定更新到 ${expectedVersion} 吗？更新后服务将自动重启。`)) return
   updating.value = true
   errorMessage.value = ''
   successMessage.value = ''
   try {
-    const data = await performUpdate()
+    const data = await performUpdate(expectedVersion)
     successMessage.value = `${data.message} ${data.hint ?? ''}`.trim()
   } catch (error: unknown) {
+    if (error instanceof ApiError && error.code === 1001) {
+      // 目标版本已变更、已无候选或已是最新：服务端未进入下载。确认已过期，
+      // 清掉旧结果使旧按钮消失，必须重新检查后再确认，禁止按旧版本重试。
+      result.value = null
+      errorMessage.value = error.message.includes('重新检查') ? error.message : `${error.message}，请重新检查更新`
+      return
+    }
     // 即使请求超时/失败，服务端仍可能继续下载并重启，明确提示避免用户立即重试
     // （Perform 用 TryLock + O_EXCL，第二个请求会立即失败，但仍请稍候）。
     errorMessage.value = (error instanceof ApiError ? error.message : '更新失败') + '，服务端可能仍在更新，请稍候'
@@ -65,7 +88,7 @@ async function handleUpdate() {
           <p class="section-kicker">Update status</p>
           <h2>版本信息</h2>
         </div>
-        <span class="panel-note">{{ result.has_update ? '有新版本' : '已是最新' }}</span>
+        <span class="panel-note">{{ statusLabel }}</span>
       </div>
       <div class="version-grid">
         <div class="version-item">
@@ -77,7 +100,7 @@ async function handleUpdate() {
           <strong>{{ result.latest_version || '—' }}</strong>
         </div>
       </div>
-      <p v-if="result.error" class="hint-text">{{ result.error }}</p>
+      <p v-if="result.error" class="error-msg" role="alert">检查更新失败：{{ result.error }}</p>
       <p v-if="result.stale_old" class="hint-text">检测到更新残留备份，请确认现场后手动删除残留 .old 再重试</p>
       <div v-if="result.release_notes" class="release-notes">
         <h3>更新内容</h3>
@@ -89,7 +112,8 @@ async function handleUpdate() {
         </button>
         <span v-if="result.download_size" class="panel-note">安装包约 {{ (result.download_size / 1024 / 1024).toFixed(1) }} MB</span>
       </div>
-      <p v-else-if="!result.error" class="hint-text">当前已是最新版本，无需更新。</p>
+      <p v-else-if="!result.error && !result.has_update && !result.latest_version" class="hint-text">未找到适用于本服务器平台的正式发布，暂无可用更新。</p>
+      <p v-else-if="!result.error && !result.has_update" class="hint-text">当前已是最新版本，无需更新。</p>
     </section>
 
     <section v-else class="update-panel empty">

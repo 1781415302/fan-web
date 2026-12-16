@@ -46,7 +46,8 @@ func (j *LibraryJob) Snapshot() ScanJob {
 }
 
 // Start 在 idle/done/error 时开 goroutine 跑 Scan 并立即返回 running。
-// 已 running 则返回当前快照，不启第二趟。
+// 已 running 则返回当前快照，不启第二趟。新任务先同步开启收件箱扫描窗口，
+// 拿到窗口后才发布 running；开窗失败直接记录 error 并返回（不持 j.mu 重入 fail）。
 func (j *LibraryJob) Start() ScanJob {
 	j.mu.Lock()
 	if j.current.State == ScanJobRunning {
@@ -55,17 +56,29 @@ func (j *LibraryJob) Start() ScanJob {
 		return snap
 	}
 	now := time.Now().UTC()
+	window, err := database.BeginInboxScan()
+	if err != nil {
+		j.current = ScanJob{State: ScanJobError, StartedAt: &now, FinishedAt: &now, Error: err.Error()}
+		snap := copyScanJob(j.current)
+		j.mu.Unlock()
+		return snap
+	}
 	j.current = ScanJob{State: ScanJobRunning, StartedAt: &now}
 	snap := copyScanJob(j.current)
 	j.mu.Unlock()
-	go j.run()
+	go j.run(window)
 	return snap
 }
 
-func (j *LibraryJob) run() {
+// run 执行一趟全库扫描。成功：先 Finish 合并收件箱，再 Close 释放窗口，最后 succeed；
+// 错误和 panic：先 Close 再 fail。窗口操作都在进入 j.mu 之前完成并已释放 inboxMu，
+// 保证终态发布后立即重启不会撞上旧窗口。defer 中的 Close 仅作幂等兜底。
+func (j *LibraryJob) run(window *database.InboxScan) {
 	handled := false
 	defer func() {
-		if rec := recover(); rec != nil {
+		rec := recover()
+		window.Close()
+		if rec != nil {
 			j.fail(fmt.Sprint(rec))
 			return
 		}
@@ -80,22 +93,22 @@ func (j *LibraryJob) run() {
 
 	result, err := j.lib.Scan()
 	if err != nil {
+		window.Close()
 		j.fail(err.Error())
 		handled = true
 		return
 	}
 
-	rows, err := unidentifiedRowsForWrite(result.Unidentified)
+	rows, err := window.Finish(unidentifiedRowsForWrite(result.Unidentified))
 	if err != nil {
+		window.Close()
 		j.fail(err.Error())
 		handled = true
 		return
 	}
-	if err := database.ReplaceUnidentified(rows); err != nil {
-		j.fail(err.Error())
-		handled = true
-		return
-	}
+	window.Close()
+	// Result.Unidentified 使用合并后的最终行，其余扫描统计保留。
+	result.Unidentified = fwbUnidentifiedFromRows(rows)
 	j.succeed(result)
 	handled = true
 }
@@ -126,16 +139,11 @@ func (j *LibraryJob) succeed(result *LibraryScanResult) {
 	j.current.Result = result
 }
 
-func unidentifiedRowsForWrite(files []UnidentifiedFile) ([]models.UnidentifiedFile, error) {
+// unidentifiedRowsForWrite 把扫描结果纯转换为收件箱行（不访问数据库）；
+// 归属过滤由 InboxScan.Finish 在合并事务内统一裁决。
+func unidentifiedRowsForWrite(files []UnidentifiedFile) []models.UnidentifiedFile {
 	rows := make([]models.UnidentifiedFile, 0, len(files))
 	for _, file := range files {
-		associated, err := database.IsFileAssociated(file.FileName, file.FilePath)
-		if err != nil {
-			return nil, err
-		}
-		if associated {
-			continue
-		}
 		candidates := make([]models.MatchCandidate, 0, len(file.Candidates))
 		for _, candidate := range file.Candidates {
 			candidates = append(candidates, models.MatchCandidate{
@@ -154,7 +162,32 @@ func unidentifiedRowsForWrite(files []UnidentifiedFile) ([]models.UnidentifiedFi
 			Candidates: candidates,
 		})
 	}
-	return rows, nil
+	return rows
+}
+
+// fwbUnidentifiedFromRows 把收件箱最终行转换回扫描结果条目，保持行序，空候选为 []。
+func fwbUnidentifiedFromRows(rows []models.UnidentifiedFile) []UnidentifiedFile {
+	files := make([]UnidentifiedFile, 0, len(rows))
+	for _, row := range rows {
+		candidates := make([]MatchCandidate, 0, len(row.Candidates))
+		for _, candidate := range row.Candidates {
+			candidates = append(candidates, MatchCandidate{
+				ID:      candidate.ID,
+				Name:    candidate.Name,
+				NameCn:  candidate.NameCn,
+				Score:   candidate.Score,
+				Year:    candidate.Year,
+				EpCount: candidate.EpCount,
+			})
+		}
+		files = append(files, UnidentifiedFile{
+			FileName:   row.FileName,
+			Reason:     row.Reason,
+			FilePath:   row.FilePath,
+			Candidates: candidates,
+		})
+	}
+	return files
 }
 
 func copyScanJob(job ScanJob) ScanJob {

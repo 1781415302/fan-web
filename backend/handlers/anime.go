@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -319,7 +320,7 @@ func (h *AnimeHandler) createAnimeFromBangumiReportInserted(bangumiID int, fileP
 	subject, err := h.bangumi.GetSubject(bangumiID)
 	if err != nil {
 		log.Printf("[Anime] 获取 Bangumi 条目 %d 失败: %v", bangumiID, err)
-		return nil, false, fmt.Errorf("%w: %v", errCreateAnimeSubject, err)
+		return nil, false, fmt.Errorf("%w: %w", errCreateAnimeSubject, err)
 	}
 	anime, inserted, err := database.CreateAnimeReportInserted(&models.Anime{
 		Title:     subject.Name,
@@ -424,27 +425,69 @@ func (h *AnimeHandler) Scan(c *gin.Context) {
 	h.scanLegacy(c, anime)
 }
 
-// scanLegacy 保持原 Scan+SyncEpisodes+整目录清收件箱语义。
+// scanLegacy legacy 单番：沿用 ScannerService.Scan 解析，以现有同文件 ID 和集号为准，
+// 经 ReconcileEpisodes(RemoveMissing=false) 原子提交（不再调用带删除的 SyncEpisodes）。
+// 未出现的旧行保留；新增同号异名或同名异号整批拒绝；前后两次枚举不一致按冲突要求重试；只清本次确认的文件名。
 func (h *AnimeHandler) scanLegacy(c *gin.Context, anime *models.Anime) {
+	ctx := c.Request.Context()
+	existingEpisodes, err := database.ListEpisodesByAnimeID(anime.ID)
+	if err != nil {
+		utils.Error(c, utils.CodeInternal, "读取已有集数失败")
+		return
+	}
+	presentBefore, err := h.scanner.PresentVideoFiles(anime.FilePath)
+	if err != nil {
+		log.Printf("[Anime] 枚举目录 %q 失败: %v", anime.FilePath, err)
+		utils.Error(c, utils.CodeInternal, "扫描番剧目录失败")
+		return
+	}
 	episodes, err := h.scanner.Scan(anime.FilePath)
 	if err != nil {
 		log.Printf("[Anime] 扫描目录 %q 失败: %v", anime.FilePath, err)
 		utils.Error(c, utils.CodeInternal, "扫描番剧目录失败")
 		return
 	}
-
-	existingEpisodes, err := database.ListEpisodesByAnimeID(anime.ID)
-	if err != nil {
-		utils.Error(c, utils.CodeInternal, "读取已有集数失败")
-		return
-	}
 	if len(existingEpisodes) > 0 && len(episodes) == 0 {
-		utils.Error(c, utils.CodeInternal, "未扫描到有效视频，已保留原有剧集")
+		utils.Error(c, utils.CodeInternal, fwaScanKeepExistingMessage)
 		return
 	}
-
-	if err := database.SyncEpisodes(anime.ID, episodes); err != nil {
+	if len(existingEpisodes) == 0 && len(episodes) == 0 {
+		// 初始空库且解析为空：直接空成功，不写库、不清收件箱。
+		utils.Success(c, gin.H{"scanned": 0, "episodes": []models.Episode{}})
+		return
+	}
+	presentAfter, err := h.scanner.PresentVideoFiles(anime.FilePath)
+	if err != nil {
+		log.Printf("[Anime] 枚举目录 %q 失败: %v", anime.FilePath, err)
+		utils.Error(c, utils.CodeInternal, "扫描番剧目录失败")
+		return
+	}
+	if !fwaSameNames(presentBefore, presentAfter) {
+		utils.Error(c, utils.CodeInternal, fwaScanDirChangedMessage)
+		return
+	}
+	desired, err := fwaLegacyDesired(anime.ID, existingEpisodes, episodes, presentAfter)
+	if err != nil {
+		log.Printf("[Anime] legacy 扫描番剧 %d 拒绝提交: %v", anime.ID, err)
+		utils.Error(c, utils.CodeInternal, err.Error())
+		return
+	}
+	if ctx.Err() != nil {
+		utils.Error(c, utils.CodeInternal, fwaScanCanceledMessage)
+		return
+	}
+	if err := database.ReconcileEpisodes(anime.ID, database.EpisodeReconcileInput{
+		ExpectedAnime: *anime,
+		Expected:      existingEpisodes,
+		Desired:       desired,
+		PresentFiles:  presentAfter,
+		RemoveMissing: false,
+	}); err != nil {
 		log.Printf("[Anime] 保存番剧 %d 集数失败: %v", anime.ID, err)
+		if errors.Is(err, database.ErrEpisodeSnapshotChanged) || errors.Is(err, database.ErrEpisodeIdentityConflict) {
+			utils.Error(c, utils.CodeInternal, scanV2ErrorMessage(err))
+			return
+		}
 		utils.Error(c, utils.CodeInternal, "保存集数失败")
 		return
 	}
@@ -453,17 +496,73 @@ func (h *AnimeHandler) scanLegacy(c *gin.Context, anime *models.Anime) {
 		utils.Error(c, utils.CodeInternal, "读取已保存集数失败")
 		return
 	}
-	if len(storedEpisodes) > 0 {
-		if err := database.DeleteUnidentifiedByDir(anime.FilePath); err != nil {
-			log.Printf("[Anime] 清除目录 %q 的未识别文件失败: %v", anime.FilePath, err)
-		}
-	}
+	h.fwaClearConfirmedInbox(ctx, anime.FilePath, storedEpisodes, storedEpisodeFileNames(desired))
 	utils.Success(c, gin.H{"scanned": len(storedEpisodes), "episodes": storedEpisodes})
 }
 
-// scanV2：runScanV2（ScanForAnime → ReconcileEpisodes(RemoveMissing=true)）→ 按已保存文件精确清收件箱。
+// 单番扫描保护文案。
+const (
+	fwaScanKeepExistingMessage = "未扫描到有效视频，已保留原有剧集"
+	fwaScanDirChangedMessage   = "目录在扫描期间发生变化，请重试（未写入任何变更）"
+	fwaScanCanceledMessage     = "请求已取消，未写入任何变更"
+)
+
+// fwaSameNames 两次目录枚举（均已排序）是否完全一致。
+func fwaSameNames(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// fwaLegacyDesired legacy 单番的 Desired：磁盘上仍在的旧行（含未被解析器选中的）原值整行保留；
+// 解析结果中同名同号沿用旧行，同名异号或新增文件与任一旧行（含缺失行）同号均整批拒绝；
+// 解析出的文件不在第二次枚举中视为目录变化，按冲突要求重试。未出现的旧行留给 RemoveMissing=false。
+func fwaLegacyDesired(animeID int64, existing, parsed []models.Episode, present []string) ([]models.Episode, error) {
+	presentSet := make(map[string]bool, len(present))
+	for _, name := range present {
+		presentSet[name] = true
+	}
+	byPath := make(map[string]models.Episode, len(existing))
+	byNumber := make(map[int]models.Episode, len(existing))
+	desired := make([]models.Episode, 0, len(existing)+len(parsed))
+	for _, ep := range existing {
+		byPath[ep.FilePath] = ep
+		byNumber[ep.EpNumber] = ep
+		if presentSet[ep.FilePath] {
+			desired = append(desired, ep)
+		}
+	}
+	for _, p := range parsed {
+		if !presentSet[p.FilePath] {
+			return nil, errors.New(fwaScanDirChangedMessage)
+		}
+		if old, ok := byPath[p.FilePath]; ok {
+			if old.EpNumber != p.EpNumber {
+				return nil, fmt.Errorf("文件 %s 已保存为第 %d 集，本次解析为第 %d 集，未写入任何变更", p.FilePath, old.EpNumber, p.EpNumber)
+			}
+			continue
+		}
+		if old, ok := byNumber[p.EpNumber]; ok {
+			return nil, fmt.Errorf("第 %d 集已绑定文件 %s，新文件 %s 无法证明是同一集，未写入任何变更", p.EpNumber, old.FilePath, p.FilePath)
+		}
+		ep := models.Episode{AnimeID: animeID, EpNumber: p.EpNumber, Title: p.Title, FilePath: p.FilePath, Duration: p.Duration}
+		byNumber[p.EpNumber] = ep
+		desired = append(desired, ep)
+	}
+	return desired, nil
+}
+
+// scanV2：prepareScanV2（ScanForAnime，WithScanContext）→ 空扫描保护 → ReconcileEpisodes(RemoveMissing=false)
+// → 返回重新读取的全量剧集（含保留的缺失行）→ 只清本次确认的文件名。
 func (h *AnimeHandler) scanV2(c *gin.Context, anime *models.Anime) {
-	storedEpisodes, err := h.runScanV2(anime)
+	ctx := c.Request.Context()
+	plan, err := h.prepareScanV2(anime, services.WithScanContext(ctx))
 	if err != nil {
 		var step *scanV2StepError
 		if errors.As(err, &step) {
@@ -473,13 +572,55 @@ func (h *AnimeHandler) scanV2(c *gin.Context, anime *models.Anime) {
 		utils.Error(c, utils.CodeInternal, scanV2ErrorMessage(err))
 		return
 	}
-	names := storedEpisodeFileNames(storedEpisodes)
-	if len(names) > 0 {
-		if err := database.DeleteUnidentifiedFiles(anime.FilePath, names); err != nil {
-			log.Printf("[Anime] 精确清除目录 %q 未识别失败: %v", anime.FilePath, err)
-		}
+	if len(plan.existing) > 0 && (len(plan.inv.PresentFiles) == 0 || len(plan.inv.Desired) == 0) {
+		// 已有剧集却扫不到可收纳文件：不提交、不清收件箱。
+		utils.Error(c, utils.CodeInternal, fwaScanKeepExistingMessage)
+		return
 	}
+	if ctx.Err() != nil {
+		utils.Error(c, utils.CodeInternal, fwaScanCanceledMessage)
+		return
+	}
+	storedEpisodes, err := h.commitScanV2(plan)
+	if err != nil {
+		var step *scanV2StepError
+		if errors.As(err, &step) {
+			utils.Error(c, utils.CodeInternal, step.msg)
+			return
+		}
+		utils.Error(c, utils.CodeInternal, scanV2ErrorMessage(err))
+		return
+	}
+	h.fwaClearConfirmedInbox(ctx, anime.FilePath, storedEpisodes, storedEpisodeFileNames(plan.inv.Desired))
 	utils.Success(c, gin.H{"scanned": len(storedEpisodes), "episodes": storedEpisodes})
+}
+
+// fwaClearConfirmedInbox 只清实际本次已确认（confirmed 且已在 stored 中）的文件名；
+// 请求已取消时跳过（入库已成功，不报告回滚）；清理失败只记日志。
+func (h *AnimeHandler) fwaClearConfirmedInbox(ctx context.Context, dir string, stored []models.Episode, confirmed []string) {
+	storedSet := make(map[string]bool, len(stored))
+	for _, ep := range stored {
+		storedSet[ep.FilePath] = true
+	}
+	seen := make(map[string]bool, len(confirmed))
+	names := make([]string, 0, len(confirmed))
+	for _, name := range confirmed {
+		if !storedSet[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		log.Printf("[Anime] 请求已取消，跳过清除目录 %q 未识别文件", dir)
+		return
+	}
+	if err := database.DeleteUnidentifiedFiles(dir, names); err != nil {
+		log.Printf("[Anime] 精确清除目录 %q 未识别失败: %v", dir, err)
+	}
 }
 
 // scanV2StepError 读库步骤失败（非匹配/对账错误），msg 为 Scan 路径原有的用户文案。
@@ -490,16 +631,6 @@ type scanV2StepError struct {
 
 func (e *scanV2StepError) Error() string { return e.msg + ": " + e.err.Error() }
 func (e *scanV2StepError) Unwrap() error { return e.err }
-
-// runScanV2 单番 v2 扫描核心：先读 existing（原样作为 Expected）→ ScanForAnime(opts) →
-// ReconcileEpisodes(RemoveMissing=true) → 返回已保存剧集。不清收件箱，由调用方决定。
-func (h *AnimeHandler) runScanV2(anime *models.Anime, opts ...services.ScanOption) ([]models.Episode, error) {
-	plan, err := h.prepareScanV2(anime, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return h.commitScanV2(plan)
-}
 
 // scanV2Plan 单番 v2 扫描的待提交结果：prepareScanV2 只读，commitScanV2 才写库。
 type scanV2Plan struct {
@@ -535,16 +666,10 @@ func (h *AnimeHandler) prepareScanV2(anime *models.Anime, opts ...services.ScanO
 	return scanV2Plan{animeID: anime.ID, expectedAnime: expectedAnime, existing: existing, inv: inv}, nil
 }
 
-// commitScanV2 以快照 CAS 在单个事务内提交 Inventory，并返回提交后的剧集。
+// commitScanV2 以快照 CAS 在单个事务内提交 Inventory（RemoveMissing=false：缺失旧行只走显式清理），
+// 并返回提交后重新读取的全量剧集；提交后读取失败返回 scanV2StepError（此时数据已提交）。
 func (h *AnimeHandler) commitScanV2(plan scanV2Plan) ([]models.Episode, error) {
-	if err := database.ReconcileEpisodes(plan.animeID, database.EpisodeReconcileInput{
-		ExpectedAnime: plan.expectedAnime,
-		Expected:      plan.existing,
-		Desired:       plan.inv.Desired,
-		PresentFiles:  plan.inv.PresentFiles,
-		Renames:       plan.inv.Renames,
-		RemoveMissing: true,
-	}); err != nil {
+	if err := database.ReconcileEpisodes(plan.animeID, fwaReconcileInput(plan)); err != nil {
 		log.Printf("[Anime] v2 保存番剧 %d 集数失败: %v", plan.animeID, err)
 		return nil, err
 	}
@@ -608,8 +733,8 @@ func (h *AnimeHandler) confirmLock(bangumiID int) *sync.Mutex {
 }
 
 // Confirm POST /api/library/inbox/confirm：收件箱点击确认的原子操作。
-// 按 bangumi_id 加进程内互斥 → 查/建番剧 → prepareScanV2(WithOnlyFiles, WithEpisodeOffset)（只读）
-// → 校验 file_names 全部可归入 → commitScanV2 原子提交 → 精确清收件箱；失败时回滚本请求新建的番剧，created=false 不删任何数据。
+// 按 bangumi_id 加进程内互斥 → 查/建番剧 → planInbox（限定导入，只读计划与预检）
+// → commitScanV2 原子提交 → 只清本次确认的文件名；失败时回滚本请求新建的番剧，created=false 不删任何数据。
 func (h *AnimeHandler) Confirm(c *gin.Context) {
 	var request confirmInboxRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -646,6 +771,7 @@ func (h *AnimeHandler) Confirm(c *gin.Context) {
 	}
 
 	result, fail := h.commitInboxFiles(inboxCommitRequest{
+		Context:       c.Request.Context(),
 		BangumiID:     request.BangumiID,
 		Dir:           services.NormalizeRelDir(request.FilePath),
 		FileNames:     request.FileNames,
@@ -665,6 +791,8 @@ func (h *AnimeHandler) Confirm(c *gin.Context) {
 
 // inboxCommitRequest commitInboxFiles 的入参：Dir 须已经 services.NormalizeRelDir 归一。
 type inboxCommitRequest struct {
+	// Context 本次请求的上下文（Confirm/AssistMatch 显式传 c.Request.Context()）；nil 视同 context.Background()。
+	Context       context.Context
 	BangumiID     int
 	Dir           string
 	FileNames     []string
@@ -674,6 +802,154 @@ type inboxCommitRequest struct {
 	// TrustedBindings 非空时（配合 TrustedTarget）追加 services.WithTrustedBindings：
 	// 提交沿用同一次请求预览得出的章节绑定，归属与快照校验照常进行。
 	TrustedBindings []matching.EpisodeBinding
+}
+
+// planInbox 收件箱确认/辅助匹配共用的只读计划（契约 4.1，供 FA4/FA5 调用）：
+// anime 必传，ID=0 仅预览；核对全批覆盖、偏移、重复号/章节、既有占号、归属及快照，不写数据库。
+// 顺序：请求文件与在盘集合求差（缺文件优先 no_match）→ 限定导入 ScanForAnime（ID=0 单独构建临时清单，
+// 已建目标走 prepareScanV2）→ 全批覆盖 → 已建目标 ValidateEpisodePlan 事务预检 → 计划结束前检查取消。
+func (h *AnimeHandler) planInbox(req inboxCommitRequest, anime *models.Anime) (scanV2Plan, *inboxCommitError) {
+	ctx := fwaInboxContext(req)
+	if anime == nil || anime.BangumiID <= 0 {
+		return scanV2Plan{}, &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonUpstream, message: "目标番剧无效，未写入任何变更"}
+	}
+	if len(req.FileNames) == 0 {
+		// 空目标集合绝不能落到 WithOnlyFiles(nil) 的“不限定”。
+		return scanV2Plan{}, &inboxCommitError{code: utils.CodeInvalidParams, reason: confirmReasonInvalid, message: "没有待匹配的文件"}
+	}
+	if ctx.Err() != nil {
+		return scanV2Plan{}, fwaInboxCanceled()
+	}
+
+	// 限定模式在匹配前先算请求文件与在盘集合的差集：缺文件优先按 no_match 退出，避免新番空清单被误分为 review。
+	present, err := h.scanner.PresentVideoFiles(anime.FilePath)
+	if err != nil {
+		log.Printf("[Anime] 收件箱计划枚举目录 %q 失败: %v", anime.FilePath, err)
+		return scanV2Plan{}, fwaInboxPlanError(err)
+	}
+	if missing := fwaUncoveredNames(req.FileNames, present); len(missing) > 0 {
+		return scanV2Plan{}, fwaInboxNoMatch(missing)
+	}
+
+	opts := fwaInboxScanOptions(req)
+	var plan scanV2Plan
+	if anime.ID == 0 {
+		// 新目标仅内存预览：不以 ID=0 读剧集、不进入事务；existing 为空，查同目录 peers。
+		peers, err := database.ListAnimesByFilePath(anime.FilePath)
+		if err != nil {
+			log.Printf("[Anime] 收件箱计划读取同目录番剧 %q 失败: %v", anime.FilePath, err)
+			return scanV2Plan{}, &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonUpstream, message: "读取同目录番剧失败"}
+		}
+		inv, err := h.scanner.ScanForAnime(*anime, []models.Episode{}, peers, opts...)
+		if err != nil {
+			log.Printf("[Anime] 收件箱计划扫描目录 %q 失败: %v", anime.FilePath, err)
+			return scanV2Plan{}, fwaInboxPlanError(err)
+		}
+		plan = scanV2Plan{animeID: 0, expectedAnime: *anime, existing: []models.Episode{}, inv: inv}
+	} else {
+		plan, err = h.prepareScanV2(anime, opts...)
+		if err != nil {
+			return scanV2Plan{}, fwaInboxPlanError(err)
+		}
+	}
+
+	// 全批覆盖：file_names 必须全部进入最终 Desired，否则只回缺失名。
+	stored := make([]string, 0, len(plan.inv.Desired))
+	for _, ep := range plan.inv.Desired {
+		stored = append(stored, ep.FilePath)
+	}
+	if missing := fwaUncoveredNames(req.FileNames, stored); len(missing) > 0 {
+		return scanV2Plan{}, fwaInboxNoMatch(missing)
+	}
+
+	if plan.animeID > 0 {
+		// 与提交共用同一校验段的事务预检（快照、既有占号、跨番认领），不写入。
+		if err := database.ValidateEpisodePlan(plan.animeID, fwaReconcileInput(plan)); err != nil {
+			log.Printf("[Anime] 收件箱计划预检番剧 %d 失败: %v", plan.animeID, err)
+			return scanV2Plan{}, fwaInboxPlanError(err)
+		}
+	}
+	if ctx.Err() != nil {
+		return scanV2Plan{}, fwaInboxCanceled()
+	}
+	return plan, nil
+}
+
+// fwaInboxContext 请求上下文；nil 视同 context.Background()。
+func fwaInboxContext(req inboxCommitRequest) context.Context {
+	if req.Context == nil {
+		return context.Background()
+	}
+	return req.Context
+}
+
+// fwaInboxScanOptions 收件箱确认/辅助匹配预览与提交共用的范围选项构建器。
+func fwaInboxScanOptions(req inboxCommitRequest) []services.ScanOption {
+	opts := []services.ScanOption{
+		services.WithScanContext(fwaInboxContext(req)),
+		services.WithScopedImport(),
+		services.WithOnlyFiles(req.FileNames),
+		services.WithEpisodeOffset(req.EpisodeOffset),
+	}
+	if req.TrustedTarget {
+		opts = append(opts, services.WithTrustedTarget())
+		if len(req.TrustedBindings) > 0 {
+			opts = append(opts, services.WithTrustedBindings(req.TrustedBindings))
+		}
+	}
+	return opts
+}
+
+// fwaReconcileInput 计划对应的认领输入（预检与提交同一份；常规路径 RemoveMissing=false）。
+func fwaReconcileInput(plan scanV2Plan) database.EpisodeReconcileInput {
+	return database.EpisodeReconcileInput{
+		ExpectedAnime: plan.expectedAnime,
+		Expected:      plan.existing,
+		Desired:       plan.inv.Desired,
+		PresentFiles:  plan.inv.PresentFiles,
+		Renames:       plan.inv.Renames,
+		RemoveMissing: false,
+	}
+}
+
+// fwaUncoveredNames 按请求顺序去重返回不在 have 中的文件名。
+func fwaUncoveredNames(want, have []string) []string {
+	haveSet := make(map[string]bool, len(have))
+	for _, name := range have {
+		haveSet[name] = true
+	}
+	var missing []string
+	seen := map[string]bool{}
+	for _, name := range want {
+		if haveSet[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		missing = append(missing, name)
+	}
+	return missing
+}
+
+// fwaInboxNoMatch 集合缺失只回缺失名。
+func fwaInboxNoMatch(missing []string) *inboxCommitError {
+	return &inboxCommitError{
+		code: utils.CodeInternal, reason: confirmReasonNoMatch,
+		message: "这些文件未能归入该条目：" + strings.Join(missing, "、"), fileNames: missing,
+	}
+}
+
+// fwaInboxCanceled 请求取消：9999 upstream，未写入。
+func fwaInboxCanceled() *inboxCommitError {
+	return &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonUpstream, message: fwaScanCanceledMessage}
+}
+
+// fwaInboxPlanError 收件箱计划/提交错误映射：在 confirmScanErrorReason 基础上，跨番认领等身份冲突与 CAS 失败同为 conflict。
+func fwaInboxPlanError(err error) *inboxCommitError {
+	reason := confirmScanErrorReason(err)
+	if errors.Is(err, database.ErrEpisodeIdentityConflict) {
+		reason = confirmReasonConflict
+	}
+	return &inboxCommitError{code: utils.CodeInternal, reason: reason, message: scanV2ErrorMessage(err)}
 }
 
 // inboxCommitResult commitInboxFiles 成功提交后的结果。
@@ -693,14 +969,18 @@ type inboxCommitError struct {
 }
 
 // commitInboxFiles 收件箱确认与辅助匹配共用的原子提交（Confirm 与 AssistMatch 共用）：
-// 按 bangumi_id 加进程内互斥 → 查/建番剧（目录以 NormalizeRelDir 比较）→ prepareScanV2(WithOnlyFiles,
-// WithEpisodeOffset[, WithTrustedTarget])（只读）→ 校验 file_names 全部进入 plan.inv.Desired →
-// commitScanV2 原子提交 → 精确清收件箱。失败时回滚本请求新建的番剧，created=false 不删任何数据。
+// 按 bangumi_id 加进程内互斥 → 重查目标（目录以 NormalizeRelDir 比较）→ CreateAnimeReportInserted →
+// planInbox（读取快照、限定导入计划与预检，只读）→ commitScanV2 原子提交 → 只清本次确认的文件名。
+// 失败时回滚本请求新建且仍为空的番剧，created=false 不删任何数据；提交后读取失败不回滚、不声称零写入。
 func (h *AnimeHandler) commitInboxFiles(req inboxCommitRequest) (inboxCommitResult, *inboxCommitError) {
+	ctx := fwaInboxContext(req)
 	lock := h.confirmLock(req.BangumiID)
 	lock.Lock()
 	defer lock.Unlock()
 
+	if ctx.Err() != nil {
+		return inboxCommitResult{}, fwaInboxCanceled()
+	}
 	existing, err := database.GetAnimeByBangumiID(req.BangumiID)
 	if err != nil {
 		log.Printf("[Anime] 收件箱确认查询番剧 %d 失败: %v", req.BangumiID, err)
@@ -714,9 +994,19 @@ func (h *AnimeHandler) commitInboxFiles(req inboxCommitRequest) (inboxCommitResu
 		}
 		anime = existing
 	} else {
+		if ctx.Err() != nil {
+			return inboxCommitResult{}, fwaInboxCanceled()
+		}
 		var inserted bool
 		anime, inserted, err = h.createAnimeFromBangumiReportInserted(req.BangumiID, req.Dir)
 		if err != nil {
+			if req.TrustedTarget && errors.Is(err, services.ErrBangumiNotFound) {
+				// 仅辅助匹配：目标详情 404 与预览同口径 review_required，且不落空番。
+				return inboxCommitResult{}, &inboxCommitError{
+					code: utils.CodeInternal, reason: confirmReasonReviewRequired,
+					message: scanV2ErrorMessage(fmt.Errorf("%w: 目标条目不存在或不可访问", services.ErrMatchReviewRequired)),
+				}
+			}
 			return inboxCommitResult{}, &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonUpstream, message: createAnimeErrorMessage(err)}
 		}
 		// 唯一索引回退返回了其它目录的既有行（并发入库竞态）：不是本请求所建，不得回滚。
@@ -727,60 +1017,35 @@ func (h *AnimeHandler) commitInboxFiles(req inboxCommitRequest) (inboxCommitResu
 		created = inserted
 	}
 
-	// 先只读生成整批结果并校验 file_names 全部可归入，再原子提交；校验失败时对数据库零写入。
-	opts := []services.ScanOption{
-		services.WithOnlyFiles(req.FileNames),
-		services.WithEpisodeOffset(req.EpisodeOffset),
-	}
-	if req.TrustedTarget {
-		opts = append(opts, services.WithTrustedTarget())
-		if len(req.TrustedBindings) > 0 {
-			opts = append(opts, services.WithTrustedBindings(req.TrustedBindings))
-		}
-	}
-	plan, err := h.prepareScanV2(anime, opts...)
-	if err != nil {
+	// 先只读生成整批计划并预检，再原子提交；计划失败时对剧集零写入。
+	plan, fail := h.planInbox(req, anime)
+	if fail != nil {
 		h.rollbackConfirmedAnime(anime.ID, created)
-		return inboxCommitResult{}, &inboxCommitError{code: utils.CodeInternal, reason: confirmScanErrorReason(err), message: scanV2ErrorMessage(err)}
+		return inboxCommitResult{}, fail
 	}
-
-	stored := make(map[string]bool, len(plan.inv.Desired))
-	for _, ep := range plan.inv.Desired {
-		stored[ep.FilePath] = true
-	}
-	var missing []string
-	seenMissing := map[string]bool{}
-	for _, name := range req.FileNames {
-		if stored[name] || seenMissing[name] {
-			continue
-		}
-		seenMissing[name] = true
-		missing = append(missing, name)
-	}
-	if len(missing) > 0 {
+	if ctx.Err() != nil {
 		h.rollbackConfirmedAnime(anime.ID, created)
-		return inboxCommitResult{}, &inboxCommitError{
-			code: utils.CodeInternal, reason: confirmReasonNoMatch,
-			message: "这些文件未能归入该条目：" + strings.Join(missing, "、"), fileNames: missing,
-		}
+		return inboxCommitResult{}, fwaInboxCanceled()
 	}
 
 	episodes, err := h.commitScanV2(plan)
 	if err != nil {
+		var step *scanV2StepError
+		if errors.As(err, &step) {
+			// 事务已提交：不得回滚或声称零写入，提示刷新核验。
+			log.Printf("[Anime] 收件箱确认番剧 %d 已提交但读取失败: %v", anime.ID, err)
+			return inboxCommitResult{}, &inboxCommitError{code: utils.CodeInternal, reason: confirmReasonUpstream, message: "已提交入库但读取结果失败，请刷新后核验"}
+		}
 		// 只清理仍为空的新建番剧；已有剧集（含其它流程并发写入）一律保留。
 		h.rollbackConfirmedAnime(anime.ID, created)
-		return inboxCommitResult{}, &inboxCommitError{code: utils.CodeInternal, reason: confirmScanErrorReason(err), message: scanV2ErrorMessage(err)}
+		return inboxCommitResult{}, fwaInboxPlanError(err)
 	}
 
-	if names := storedEpisodeFileNames(episodes); len(names) > 0 {
-		if err := database.DeleteUnidentifiedFiles(req.Dir, names); err != nil {
-			log.Printf("[Anime] 精确清除目录 %q 未识别失败: %v", req.Dir, err)
-		}
-	}
+	h.fwaClearConfirmedInbox(ctx, req.Dir, episodes, req.FileNames)
 	return inboxCommitResult{anime: anime, created: created, episodes: episodes}, nil
 }
 
-// confirmScanErrorReason 将 runScanV2 错误映射为 ConfirmErrorData.reason。
+// confirmScanErrorReason 将单番/收件箱扫描与提交错误映射为 ConfirmErrorData.reason。
 func confirmScanErrorReason(err error) string {
 	switch {
 	case errors.Is(err, services.ErrMatchReviewRequired):

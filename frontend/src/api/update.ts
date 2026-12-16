@@ -21,10 +21,13 @@ export async function checkUpdate(): Promise<UpdateCheckData> {
 // 否则 axios 会以 ECONNABORTED 中止并造成"假失败"。
 const UPDATE_TIMEOUT_MS = 300_000
 
-export async function performUpdate(): Promise<{ message: string; hint: string }> {
+// expectedVersion 为用户确认的 latest_version（契约 4.5）：服务端在更新锁内重新选择版本并比较，
+// 目标已变更或已无候选时返回 1001，要求重新检查；省略时保持旧请求（空体），由服务端重新选择。
+export async function performUpdate(expectedVersion?: string): Promise<{ message: string; hint: string }> {
+  const body = expectedVersion === undefined ? undefined : { expected_version: expectedVersion }
   const response = await api.post<ApiResponse<{ message: string; hint: string }>>(
     '/admin/update/perform',
-    undefined,
+    body,
     { timeout: UPDATE_TIMEOUT_MS },
   )
   return unwrap(response)

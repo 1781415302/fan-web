@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../api/media_api.dart';
 import '../models/anime.dart';
 import '../models/download.dart';
+import '../models/session_stamp.dart';
 import '../providers/auth_provider.dart';
 import '../providers/download_provider.dart';
 
@@ -52,12 +53,31 @@ class _DownloadJob {
     required this.serverUrl,
     required this.episode,
     required this.animeTitle,
+    required this.owner,
   });
 
   final String serverUrl;
   final Episode episode;
   final String animeTitle;
+
+  /// 创建作业时捕获的会话快照（契约 4.10）：整个作业（含 416 重试）只用它的票据，
+  /// 不在实际请求时换成新会话。null 仅用于入队即失败的描述，不会运行。
+  final SessionStamp? owner;
+
+  /// 作业从创建即持有独立取消令牌：准备、请求、流各阶段共用。
+  final CancelToken cancelToken = CancelToken();
   final Completer<void> done = Completer<void>();
+
+  /// 取消状态：cancel / cancelForeign / delete / dispose 先置位，再等资源关闭。
+  bool cancelled = false;
+
+  /// 已进入最终 rename+索引提交临界区：此后取消以实际提交结果为准。
+  bool committing = false;
+
+  /// 本作业最近一次推送的状态（供 entry 还原）。
+  DownloadTaskState state = const DownloadTaskState(
+    status: DownloadStatus.queued,
+  );
 
   DownloadKey get key => DownloadKey(serverUrl, episode.id);
 }
@@ -70,8 +90,11 @@ class DownloadIndexStore {
   final Ref _ref;
   Future<void> _chain = Future<void>.value();
 
+  // 引擎解析过的下载根目录：提交临界区在 dispose 后仍需落索引，届时不得再访问 Ref。
+  String? _root;
+
   Future<String> _indexPath() async {
-    final root = await _ref.read(downloadsRootProvider.future);
+    final root = _root ?? await _ref.read(downloadsRootProvider.future);
     return '$root/downloads/index.json';
   }
 
@@ -225,6 +248,8 @@ class DownloadIndexStore {
 
 /// 移动端下载引擎：串行队列 + dio 下载 + 断点续传 + 卡死检测。
 /// 不 import 任何 widget/screen/player；索引走文件（不用 SharedPreferences）。
+/// 作业从创建即持有独立取消令牌与原会话快照（契约 4.10）：只向原 serverUrl 发送原票据，
+/// 会话切换由 [cancelForeign] 立即清除不属当前会话的排队/活动任务。
 class EpisodeDownloader {
   EpisodeDownloader(
     this._ref, {
@@ -245,10 +270,17 @@ class EpisodeDownloader {
 
   final List<_DownloadJob> _pending = [];
   _DownloadJob? _active;
-  CancelToken? _activeToken;
+  // 每键当前有效作业（排队或活动）：只有它能推送该键状态，被清除的旧作业迟到的状态被丢弃。
+  final Map<DownloadKey, _DownloadJob> _live = {};
+  // 本次运行内失败的作业描述（不持久化），供 entry 与重试。
+  final Map<DownloadKey, _DownloadJob> _failed = {};
   final Map<DownloadKey, DownloadRecord> _completed = {};
   // 已知落盘文件名（含失败残留的 .part 定位），key -> "9_23.mp4"。
   final Map<DownloadKey, String> _fileNames = {};
+  // 未完成 .part 的续用归属：写入该 .part 的会话。切换会话后清理先前会话的 .part。
+  final Map<DownloadKey, SessionStamp?> _partOwners = {};
+  // 切换会话后的 .part 清理链：新作业进入文件阶段前等待，清理结束前禁止同键重入。
+  Future<void> _partCleanup = Future<void>.value();
   String? _cachedRoot;
   bool _disposed = false;
   late final DownloadIndexStore _store = DownloadIndexStore(_ref);
@@ -268,13 +300,112 @@ class EpisodeDownloader {
   List<DownloadRecord> get completedRecords =>
       List.unmodifiable(_completed.values);
 
-  void dispose() {
-    _disposed = true;
-    try {
-      _activeToken?.cancel('dispose');
-    } catch (_) {
-      // 取消失败不阻塞释放。
+  /// 立即标记并清除不属于 current 会话的排队/活动任务；不删已完成文件（契约 4.10）。
+  /// 已进入提交临界区的作业以实际提交结果为准（已完成文件按服共享）。
+  /// 同时清除先前会话的失败描述，并在其活动作业释放资源后删除先前会话未完成的 .part。
+  void cancelForeign(SessionStamp? current) {
+    if (_disposed) return;
+    final active = _active;
+    for (final job in List.of(_live.values)) {
+      if (job.owner == current || job.committing) continue;
+      _markCancelled(job, 'session-changed');
+      _emitJob(job, const DownloadTaskState(status: DownloadStatus.idle));
+      _live.remove(job.key);
+      if (_pending.remove(job)) {
+        _completeDone(job);
+      }
     }
+    for (final entry in List.of(_failed.entries)) {
+      if (entry.value.owner == current) continue;
+      _failed.remove(entry.key);
+      _emit(entry.key, const DownloadTaskState(status: DownloadStatus.idle));
+    }
+    final previous = _partCleanup;
+    _partCleanup = previous.then(
+      (_) => _cleanForeignParts(current, active),
+    );
+  }
+
+  /// 删除先前会话未完成任务的 .part（不删除共享的已完成文件）。
+  /// 先等被取消的活动作业关闭响应流与 sink，避免与正在写入的文件并发。
+  Future<void> _cleanForeignParts(
+    SessionStamp? current,
+    _DownloadJob? active,
+  ) async {
+    try {
+      if (active != null && active.owner != current) {
+        await active.done.future;
+      }
+      final root = _cachedRoot;
+      for (final entry in List.of(_partOwners.entries)) {
+        if (entry.value == current) continue;
+        _partOwners.remove(entry.key);
+        final name = _fileNames[entry.key];
+        if (root == null || name == null) continue;
+        try {
+          final part = File(
+            '${downloadDirFor(root, entry.key.serverUrl)}/$name.part',
+          );
+          if (await part.exists()) {
+            await part.delete();
+          }
+        } catch (_) {
+          // 单个 .part 删除失败留给下次 restoreIndex 的孤儿清理。
+        }
+      }
+    } catch (_) {
+      // 清理失败不阻塞后续作业。
+    }
+  }
+
+  /// 返回内存任务或从索引还原的条目（契约 4.10）：已完成优先，其次排队/活动，
+  /// 再次本次运行内的失败记录。已完成还原的 Episode：title=''、duration=0、filePath=fileName。
+  DownloadEntry? entry(DownloadKey key) {
+    final record = _completed[key];
+    if (record != null) {
+      return DownloadEntry(
+        key: key,
+        animeTitle: record.animeTitle,
+        episode: Episode(
+          id: record.episodeId,
+          animeId: record.animeId,
+          epNumber: record.epNumber,
+          title: '',
+          filePath: record.fileName,
+          duration: 0,
+        ),
+        task: DownloadTaskState(
+          status: DownloadStatus.completed,
+          receivedBytes: record.fileSize,
+          totalBytes: record.fileSize,
+        ),
+        record: record,
+      );
+    }
+    final job = _live[key] ?? _failed[key];
+    if (job == null) return null;
+    return DownloadEntry(
+      key: key,
+      animeTitle: job.animeTitle,
+      episode: job.episode,
+      task: job.state,
+    );
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    // 排队作业立即结束；活动作业经取消令牌关闭响应流与 sink 后由自身完成 done。
+    for (final job in _pending) {
+      _markCancelled(job, 'dispose');
+      _completeDone(job);
+    }
+    _pending.clear();
+    final active = _active;
+    if (active != null) {
+      _markCancelled(active, 'dispose');
+    }
+    _live.clear();
     try {
       _dio.close();
     } catch (_) {
@@ -283,87 +414,99 @@ class EpisodeDownloader {
   }
 
   /// 幂等：queued/downloading 中或已有 completed 记录时 no-op；
-  /// failed/idle 时入队并 pump。返回的 Future 在本任务结束（完成/失败/
-  /// 取消）后完成，便于测试等待；失败经状态回调表达，不抛异常。
+  /// failed/idle 时入队并 pump。入队时捕获当前有效会话快照并校验与 serverUrl 一致，
+  /// 同步创建作业。返回的 Future 在本任务结束（完成/失败/取消）后完成，
+  /// 便于测试等待；失败经状态回调表达，不抛异常。
   Future<void> enqueue({
     required String serverUrl,
     required Episode episode,
     required String animeTitle,
   }) {
+    if (_disposed) {
+      return Future.value();
+    }
+    final key = DownloadKey(serverUrl, episode.id);
+    if (_completed.containsKey(key) || _live.containsKey(key)) {
+      return Future.value();
+    }
+    final owner = _currentStamp();
     final job = _DownloadJob(
       serverUrl: serverUrl,
       episode: episode,
       animeTitle: animeTitle,
+      owner: owner,
     );
-    if (_disposed) {
+    _failed.remove(key);
+    if (owner == null || owner.serverUrl != serverUrl) {
+      // 无有效会话或会话不属于该服务器：不建请求、不写文件，记为本次失败。
+      job.state = const DownloadTaskState(
+        status: DownloadStatus.failed,
+        errorMessage: '请先登录',
+      );
+      _failed[key] = job;
+      _emit(key, job.state);
       return Future.value();
     }
-    if (_completed.containsKey(job.key)) {
-      return Future.value();
-    }
-    if (_active?.key == job.key ||
-        _pending.any((j) => j.key == job.key)) {
-      return Future.value();
-    }
+    _live[key] = job;
     _pending.add(job);
-    _emit(job.key, const DownloadTaskState(status: DownloadStatus.queued));
+    _emitJob(job, const DownloadTaskState(status: DownloadStatus.queued));
     _pump();
     return job.done.future;
   }
 
-  /// 取消活动/排队任务；.part 保留（重试可续传）；状态回 idle。
+  /// 取消活动/排队任务：先设置作业取消状态，再等资源关闭；.part 保留（同一会话重试可续传）；
+  /// 未提交的取消回 idle，已进入提交临界区的以实际结果为准。
   /// 已 completed 的记录不受影响（删除走 delete）。
   Future<void> cancel(String serverUrl, int episodeId) async {
     final key = DownloadKey(serverUrl, episodeId);
-    final pendingIndex = _pending.indexWhere((j) => j.key == key);
-    if (pendingIndex >= 0) {
-      final job = _pending.removeAt(pendingIndex);
-      if (!job.done.isCompleted) {
-        job.done.complete();
-      }
-      _emit(key, const DownloadTaskState(status: DownloadStatus.idle));
+    final job = _live[key];
+    if (job == null) {
+      // 非活动/排队任务（failed/completed/未知）不做状态改动。
       return;
     }
-    if (_active?.key == key) {
-      try {
-        _activeToken?.cancel('user-cancel');
-      } catch (_) {
-        // 取消信令失败则等待任务自行结束。
-      }
-      try {
-        await _active?.done.future.timeout(const Duration(seconds: 10));
-      } catch (_) {
-        // 等待超时也不阻塞调用方。
-      }
+    _markCancelled(job, 'user-cancel');
+    if (_pending.remove(job)) {
+      // 尚未开始的作业：0 请求，直接回 idle。
+      _emitJob(job, const DownloadTaskState(status: DownloadStatus.idle));
+      _live.remove(key);
+      _completeDone(job);
       return;
     }
-    // 非活动/排队任务（failed/completed/未知）不做状态改动。
+    await job.done.future;
   }
 
-  /// 先 cancel，再删文件 + 索引；completed 也允许直接删；最终回 idle。
+  /// 先取消并等待同键作业结束（含提交临界区，不超时），再删文件 + 索引；
+  /// completed 也允许直接删。任一文件或索引删除失败抛 [FileSystemException]
+  /// （可重试），状态按实际文件结果：正式文件仍在保持 completed，否则回 idle。
   Future<void> delete(String serverUrl, int episodeId) async {
     final key = DownloadKey(serverUrl, episodeId);
-    final pendingIndex = _pending.indexWhere((j) => j.key == key);
-    if (pendingIndex >= 0) {
-      final job = _pending.removeAt(pendingIndex);
-      if (!job.done.isCompleted) {
-        job.done.complete();
+    final job = _live[key];
+    if (job != null) {
+      _markCancelled(job, 'delete');
+      if (_pending.remove(job)) {
+        _live.remove(key);
+        _completeDone(job);
+      } else {
+        await job.done.future;
       }
     }
-    if (_active?.key == key) {
-      try {
-        _activeToken?.cancel('delete');
-      } catch (_) {
-        // 取消信令失败则继续删索引与残留文件。
-      }
-      try {
-        await _active?.done.future.timeout(const Duration(seconds: 10));
-      } catch (_) {
-        // 等待超时也不阻塞删除。
-      }
+    // 已被 cancelForeign 移出但仍在释放资源的同键活动作业同样要等它结束。
+    final active = _active;
+    if (active != null && active.key == key) {
+      await active.done.future;
     }
+    _failed.remove(key);
+    var failed = false;
+    var recordFileGone = true;
+    String? root;
     try {
-      final root = _cachedRoot ?? await _resolveRoot();
+      root = _cachedRoot ?? await _resolveRoot();
+    } catch (_) {
+      // 根目录不可用：无法确认文件已删除，不改动索引与内存态。
+      failed = true;
+      recordFileGone = false;
+    }
+    if (root != null) {
       final dir = downloadDirFor(root, serverUrl);
       final record = _completed[key];
       final known = _fileNames[key];
@@ -378,7 +521,10 @@ class EpisodeDownloader {
             await file.delete();
           }
         } catch (_) {
-          // 单个文件删除失败不阻塞其余清理。
+          failed = true;
+          if (record != null && name == record.fileName) {
+            recordFileGone = false;
+          }
         }
       }
       // 兜底：按 episodeId 精确匹配该集残留（含未知扩展名的 .part）。
@@ -393,24 +539,34 @@ class EpisodeDownloader {
             try {
               await entity.delete();
             } catch (_) {
-              // 单个残留删除失败不阻塞。
+              failed = true;
+              if (record != null && name == record.fileName) {
+                recordFileGone = false;
+              }
             }
           }
         }
       } catch (_) {
-        // 目录遍历失败不阻塞索引清理。
+        failed = true;
       }
-    } catch (_) {
-      // 根目录解析失败时仍继续清理索引与内存态。
+      if (recordFileGone) {
+        try {
+          await _store.remove(serverUrl, episodeId);
+        } catch (_) {
+          // 索引删除失败：文件已删，下次启动 restoreIndex 会剔除失效记录；本次如实报错。
+          failed = true;
+        }
+      }
     }
-    try {
-      await _store.remove(serverUrl, episodeId);
-    } catch (_) {
-      // 索引删除失败不阻塞状态复位。
+    if (recordFileGone) {
+      _completed.remove(key);
+      _fileNames.remove(key);
+      _partOwners.remove(key);
+      _emit(key, const DownloadTaskState(status: DownloadStatus.idle));
     }
-    _completed.remove(key);
-    _fileNames.remove(key);
-    _emit(key, const DownloadTaskState(status: DownloadStatus.idle));
+    if (failed) {
+      throw const FileSystemException('删除下载失败，请重试');
+    }
   }
 
   /// 加载 index.json、剔除文件已丢失的记录、删除所有孤儿 .part 与
@@ -420,6 +576,7 @@ class EpisodeDownloader {
   /// 注意已知限制：App 进后台可能被系统杀死；被杀后 .part 会在下次启动
   /// 被此处清理删除，重新点击下载将从头下载；已完成的下载不受影响。
   /// index.json 存在但读取失败/损坏时只清 .part，不删任何正式视频（避免误删离线视频）。
+  /// 根目录不可用时抛 [StateError]。直接构造的引擎不会自动调用（避免误删已有 .part）。
   Future<void> restoreIndex() async {
     final loaded = await _store.loadForRestore();
     final records = loaded.records;
@@ -428,8 +585,8 @@ class EpisodeDownloader {
     try {
       root = await _resolveRoot();
     } catch (_) {
-      // 根目录不可用时无法校验，保留空内存态。
-      return;
+      // 根目录不可用时无法校验：抛 StateError 交由调用方（FD3 ready）提示错误。
+      throw StateError('下载目录不可用');
     }
     final valid = <DownloadKey, DownloadRecord>{};
     for (final record in records) {
@@ -527,48 +684,45 @@ class EpisodeDownloader {
       await _runJob(job);
     } catch (_) {
       // _runJob 内部分支已覆盖所有已知失败；此处仅兜底未知异常。
-      _emit(
-        job.key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
         ),
       );
     } finally {
-      _active = null;
-      _activeToken = null;
-      if (!job.done.isCompleted) {
-        job.done.complete();
+      if (identical(_active, job)) {
+        _active = null;
       }
+      if (identical(_live[job.key], job)) {
+        _live.remove(job.key);
+        if (job.state.status == DownloadStatus.failed) {
+          _failed[job.key] = job;
+        }
+      }
+      // 失败、取消、dispose 都必须完成 done；结束后不再访问 Ref。
+      _completeDone(job);
       _pump();
     }
   }
 
   Future<void> _runJob(_DownloadJob job) async {
     final key = job.key;
-    // token 每次 attempt 启动时从 authProvider 读当前值。
-    String token = '';
-    try {
-      token = _ref.read(authProvider).token ?? '';
-    } catch (_) {
-      token = '';
-    }
-    if (token.isEmpty) {
-      _emit(
-        key,
-        const DownloadTaskState(
-          status: DownloadStatus.failed,
-          errorMessage: '请先登录',
-        ),
-      );
+    // 切换会话后的 .part 清理结束前不进入文件阶段（禁止同键复用先前会话的 .part）。
+    await _partCleanup;
+    if (_stopIfInvalid(job)) {
       return;
     }
     late final String root;
     try {
       root = await _resolveRoot();
     } catch (_) {
-      _emit(
-        key,
+      if (_stopIfInvalid(job)) {
+        return;
+      }
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -576,12 +730,18 @@ class EpisodeDownloader {
       );
       return;
     }
+    if (_stopIfInvalid(job)) {
+      return;
+    }
     final dir = downloadDirFor(root, job.serverUrl);
     try {
       await Directory(dir).create(recursive: true);
     } catch (_) {
-      _emit(
-        key,
+      if (_stopIfInvalid(job)) {
+        return;
+      }
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -603,12 +763,13 @@ class EpisodeDownloader {
     } catch (_) {
       resumeFrom = 0;
     }
+    // token 固定为作业创建时捕获的原会话票据（_attempt 每次尝试先复核归属）。
     await _attempt(
       job: job,
       targetPath: targetPath,
       partPath: partPath,
       resumeFrom: resumeFrom,
-      token: token,
+      token: job.owner?.token ?? '',
       retried: false,
     );
   }
@@ -621,11 +782,13 @@ class EpisodeDownloader {
     required String token,
     required bool retried,
   }) async {
-    final key = job.key;
-    final cancelToken = CancelToken();
-    _activeToken = cancelToken;
-    _emit(
-      key,
+    // 每次尝试（含 416 重试）先核对原身份仍与当前会话、当前客户端一致，再发请求。
+    if (_stopIfInvalid(job)) {
+      return;
+    }
+    final cancelToken = job.cancelToken;
+    _emitJob(
+      job,
       DownloadTaskState(
         status: DownloadStatus.downloading,
         receivedBytes: resumeFrom,
@@ -650,23 +813,24 @@ class EpisodeDownloader {
         cancelToken: cancelToken,
       );
     } on DioException catch (e) {
-      if (CancelToken.isCancel(e) || cancelToken.isCancelled) {
+      if (CancelToken.isCancel(e) || cancelToken.isCancelled || job.cancelled) {
         // 用户取消（含 delete）：状态回 idle，.part 保留。
-        _emit(key, const DownloadTaskState(status: DownloadStatus.idle));
+        _emitJob(job, const DownloadTaskState(status: DownloadStatus.idle));
         return;
       }
       if (e.response?.statusCode == 401) {
-        _emit(
-          key,
+        _emitJob(
+          job,
           const DownloadTaskState(
             status: DownloadStatus.failed,
             errorMessage: '登录状态已失效',
           ),
         );
+        _expireIfCurrent(job);
         return;
       }
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -674,8 +838,8 @@ class EpisodeDownloader {
       );
       return;
     } catch (_) {
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -684,14 +848,22 @@ class EpisodeDownloader {
       return;
     }
 
+    // 请求返回后复核取消、归属与 disposed：已取消则关闭响应流，不再写文件。
+    if (_stopIfInvalid(job)) {
+      final body = response.data;
+      if (body != null) {
+        await _closeBody(body);
+      }
+      return;
+    }
     final status = response.statusCode ?? 0;
     final contentType =
         response.headers.value('content-type') ??
         response.headers.value(Headers.contentTypeHeader);
     final payload = response.data;
     if (payload == null) {
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -702,8 +874,8 @@ class EpisodeDownloader {
 
     if (status == 404) {
       await _drainBody(payload);
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '服务器不支持下载或文件不存在',
@@ -713,13 +885,17 @@ class EpisodeDownloader {
     }
     if (status == 401) {
       await _drainBody(payload);
-      _emit(
-        key,
+      if (_stopIfInvalid(job)) {
+        return;
+      }
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '登录状态已失效',
         ),
       );
+      _expireIfCurrent(job);
       return;
     }
     if (status == 416) {
@@ -741,8 +917,8 @@ class EpisodeDownloader {
         );
         return;
       }
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -753,8 +929,14 @@ class EpisodeDownloader {
     if (status == 200 && _isJsonContentType(contentType)) {
       // HTTP 200 + JSON = 信封错误（集数已删 1002、未登录 2001 等）。
       final body = await _readBody(payload);
+      if (_stopIfInvalid(job)) {
+        return;
+      }
       final failure = _envelopeFailure(body);
-      _emit(key, failure);
+      _emitJob(job, failure);
+      if (_isUnauthorizedEnvelope(body)) {
+        _expireIfCurrent(job);
+      }
       return;
     }
     if (status == 206 || status == 200) {
@@ -794,12 +976,18 @@ class EpisodeDownloader {
     // 其余 <500 状态：JSON 按信封解析，否则通用失败。
     if (_isJsonContentType(contentType)) {
       final body = await _readBody(payload);
-      _emit(key, _envelopeFailure(body));
+      if (_stopIfInvalid(job)) {
+        return;
+      }
+      _emitJob(job, _envelopeFailure(body));
+      if (_isUnauthorizedEnvelope(body)) {
+        _expireIfCurrent(job);
+      }
       return;
     }
     await _drainBody(payload);
-    _emit(
-      key,
+    _emitJob(
+      job,
       const DownloadTaskState(
         status: DownloadStatus.failed,
         errorMessage: '下载失败，请重试',
@@ -817,6 +1005,13 @@ class EpisodeDownloader {
     required CancelToken cancelToken,
   }) async {
     final key = job.key;
+    // 打开 .part 前复核：取消、归属变化或 dispose 后不得再写文件，只关闭响应流。
+    if (_stopIfInvalid(job)) {
+      await _closeBody(body);
+      return;
+    }
+    // 记录 .part 续用归属：同一会话取消后可续传，切换会话后由 cancelForeign 清理。
+    _partOwners[key] = job.owner;
     IOSink? sink;
     try {
       sink = File(
@@ -824,8 +1019,8 @@ class EpisodeDownloader {
       ).openWrite(mode: offset > 0 ? FileMode.append : FileMode.write);
     } catch (_) {
       await _drainBody(body);
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -871,8 +1066,8 @@ class EpisodeDownloader {
           now.difference(lastReport) >= _progressInterval) {
         lastReportBytes = received;
         lastReport = now;
-        _emit(
-          key,
+        _emitJob(
+          job,
           DownloadTaskState(
             status: DownloadStatus.downloading,
             receivedBytes: received,
@@ -933,7 +1128,7 @@ class EpisodeDownloader {
     }
 
     // 错误/取消路径必须 drain/关闭响应流与 IOSink，避免 dio 连接泄漏。
-    if (userCancelled || cancelToken.isCancelled) {
+    if (userCancelled || cancelToken.isCancelled || job.cancelled) {
       try {
         await subscription?.cancel();
       } catch (_) {
@@ -954,7 +1149,7 @@ class EpisodeDownloader {
       } catch (_) {
         // 关闭失败不阻塞状态复位。
       }
-      _emit(key, const DownloadTaskState(status: DownloadStatus.idle));
+      _emitJob(job, const DownloadTaskState(status: DownloadStatus.idle));
       return;
     }
     if (stallFired) {
@@ -978,8 +1173,8 @@ class EpisodeDownloader {
       } catch (_) {
         // 关闭失败不阻塞状态上报。
       }
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载超时，请重试',
@@ -1003,8 +1198,8 @@ class EpisodeDownloader {
       } catch (_) {
         // 关闭失败不阻塞状态上报。
       }
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -1025,8 +1220,8 @@ class EpisodeDownloader {
       } catch (_) {
         // 关闭失败不阻塞状态上报。
       }
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载不完整',
@@ -1037,8 +1232,8 @@ class EpisodeDownloader {
     try {
       await sink.flush();
     } catch (_) {
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -1054,8 +1249,8 @@ class EpisodeDownloader {
     try {
       await sink.close();
     } catch (_) {
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -1063,6 +1258,12 @@ class EpisodeDownloader {
       );
       return;
     }
+    // 进入提交临界区前最后复核取消、归属与 disposed：未提交的取消回 idle 并保留 .part。
+    if (_stopIfInvalid(job)) {
+      return;
+    }
+    // 提交临界区：此后取消请求等待提交结束，以实际结果为准（delete 必须等它结束再删）。
+    job.committing = true;
     try {
       final target = File(targetPath);
       if (await target.exists()) {
@@ -1070,8 +1271,8 @@ class EpisodeDownloader {
       }
       await File(partPath).rename(targetPath);
     } catch (_) {
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -1101,8 +1302,8 @@ class EpisodeDownloader {
       } catch (_) {
         // 删除失败留给下次 restoreIndex 的孤儿清理。
       }
-      _emit(
-        key,
+      _emitJob(
+        job,
         const DownloadTaskState(
           status: DownloadStatus.failed,
           errorMessage: '下载失败，请重试',
@@ -1111,8 +1312,9 @@ class EpisodeDownloader {
       return;
     }
     _completed[key] = record;
-    _emit(
-      key,
+    _partOwners.remove(key);
+    _emitJob(
+      job,
       DownloadTaskState(
         status: DownloadStatus.completed,
         receivedBytes: received,
@@ -1174,7 +1376,92 @@ class EpisodeDownloader {
   Future<String> _resolveRoot() async {
     final root = await _ref.read(downloadsRootProvider.future);
     _cachedRoot = root;
+    _store._root = root;
     return root;
+  }
+
+  SessionStamp? _currentStamp() {
+    if (_disposed) return null;
+    try {
+      return _ref.read(authProvider).stamp;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 原身份仍是当前会话且当前客户端仍持有同一地址与票据（契约 4.8/4.10）。
+  /// disposed 后不再访问 Ref。
+  bool _owns(_DownloadJob job) {
+    final owner = job.owner;
+    if (_disposed || owner == null) return false;
+    try {
+      return ownsSession(_ref.read(authProvider), owner) &&
+          _ref.read(apiClientProvider).matchesSession(owner);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 每个 await 后复核：disposed、已取消或归属失效即停止。归属失效视同取消（回 idle，
+  /// 保留 .part 供 cancelForeign 按会话清理）。返回 true 表示调用方应立即返回。
+  bool _stopIfInvalid(_DownloadJob job) {
+    if (_disposed) return true;
+    if (!job.cancelled && _owns(job)) return false;
+    job.cancelled = true;
+    _emitJob(job, const DownloadTaskState(status: DownloadStatus.idle));
+    return true;
+  }
+
+  /// 401 / 业务 2001：仅原身份仍是当前会话时才触发登录失效。
+  void _expireIfCurrent(_DownloadJob job) {
+    if (!_owns(job)) return;
+    try {
+      _ref.read(authProvider.notifier).onUnauthorized();
+    } catch (_) {
+      // 失效通知失败不影响下载状态。
+    }
+  }
+
+  static bool _isUnauthorizedEnvelope(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      return decoded is Map &&
+          decoded['code'] is num &&
+          (decoded['code'] as num).toInt() == 2001;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _markCancelled(_DownloadJob job, String reason) {
+    job.cancelled = true;
+    try {
+      job.cancelToken.cancel(reason);
+    } catch (_) {
+      // 取消信令失败则等待作业在下一个检查点自行结束。
+    }
+  }
+
+  void _completeDone(_DownloadJob job) {
+    if (!job.done.isCompleted) {
+      job.done.complete();
+    }
+  }
+
+  /// 取消后关闭未读取的响应流（不读完剩余数据）。
+  Future<void> _closeBody(ResponseBody body) async {
+    try {
+      await body.stream.listen(null, cancelOnError: true).cancel();
+    } catch (_) {
+      // 关闭失败不阻塞取消。
+    }
+  }
+
+  /// 仅同键当前有效作业可推送状态；被清除的旧作业迟到的状态一律丢弃。
+  void _emitJob(_DownloadJob job, DownloadTaskState state) {
+    if (!identical(_live[job.key], job)) return;
+    job.state = state;
+    _emit(job.key, state);
   }
 
   void _emit(DownloadKey key, DownloadTaskState state) {

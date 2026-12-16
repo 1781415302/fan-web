@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -147,6 +148,9 @@ func main() {
 		admin.DELETE("/api-keys/:id", apiKeyHandler.Delete)
 		admin.GET("/update/check", updateHandler.Check)
 		admin.POST("/update/perform", updateHandler.Perform)
+		// 显式清理失效剧集：仅管理员 JWT（admin 组 = JWTAuth + RequireAdmin），API Key 不可调用。
+		admin.GET("/animes/:id/missing", animeHandler.PreviewMissing)
+		admin.POST("/animes/:id/missing/cleanup", animeHandler.DeleteMissing)
 	}
 
 	distFS, err := fs.Sub(web.Dist, "dist")
@@ -170,6 +174,10 @@ func main() {
 	} else {
 		log.Printf("端口回退到 %d（配置为 %d），保留 .old 与 .pre-migration.bak 以便回滚", actualPort, cfg.Server.Port)
 	}
+	// 监听成功后启动唯一 Bangumi 出站同步消费协程：启动立即消费持久队列，ctx 取消后退出。
+	syncCtx, stopSync := context.WithCancel(context.Background())
+	defer stopSync()
+	go bangumiSync.Run(syncCtx)
 	server := &http.Server{
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,

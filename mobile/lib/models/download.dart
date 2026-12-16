@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'anime.dart';
+
 enum DownloadStatus { idle, queued, downloading, completed, failed }
 
 /// 身份键：服务器 + 集数（文件内容与用户无关，故意不含 userId）。
@@ -39,6 +41,24 @@ class DownloadTaskState {
   // 文件总字节；0 = 未知（响应未给出总长）。
   final int totalBytes;
   final String? errorMessage;
+}
+
+/// 下载任务的内存描述（契约 4.10）：供下载页与播放器消费；record 只在 completed 存在。
+/// 仅存内存，索引格式保持 v1。
+final class DownloadEntry {
+  const DownloadEntry({
+    required this.key,
+    required this.animeTitle,
+    required this.episode,
+    required this.task,
+    this.record,
+  });
+
+  final DownloadKey key;
+  final String animeTitle;
+  final Episode episode;
+  final DownloadTaskState task;
+  final DownloadRecord? record;
 }
 
 /// 已完成下载的持久化记录（index.json 的 records 数组元素）。

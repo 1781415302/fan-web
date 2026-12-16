@@ -13,7 +13,9 @@ import '../models/playback_interaction.dart'
 import '../models/playback_seek.dart';
 import '../providers/anime_provider.dart';
 import '../providers/auth_provider.dart';
+import '../providers/download_provider.dart';
 import '../providers/player_provider.dart';
+import '../services/media_prefetch.dart';
 import '../theme/app_theme.dart';
 import '../widgets/player_gesture_surface.dart';
 
@@ -23,6 +25,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     required this.episodeId,
     this.animeTitle,
     this.episodeNumber,
+    this.localOnly = false,
     super.key,
   });
 
@@ -30,6 +33,9 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final int episodeId;
   final String? animeTitle;
   final int? episodeNumber;
+
+  /// 来自下载页时为 true：只播放本地文件（契约 4.11）；集数列表只查下载索引。
+  final bool localOnly;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
@@ -81,12 +87,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         status: _EpisodeListStatus.loading,
         items: const <Episode>[],
       ));
-  // 列表身份 (serverUrl, userId, animeId)；无有效登录时为 null。
-  (String, int, int)? _listIdentity;
+  // 列表身份 (serverUrl, userId, animeId, localOnly)；无有效登录时为 null。
+  _ListIdentity? _listIdentity;
   // 当前快照所属身份：与 _listIdentity 不一致时快照不可见。
-  (String, int, int)? _publishedListIdentity;
+  _ListIdentity? _publishedListIdentity;
   // 已主动加载过的身份：不变身份的首次进入只加载一次。
-  (String, int, int)? _requestedListIdentity;
+  _ListIdentity? _requestedListIdentity;
   int _listGeneration = 0;
   bool _listLoading = false;
   bool _listSyncScheduled = false;
@@ -101,6 +107,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   TemporaryBoostSession? _activeBoost;
   // 当前触摸序列开始时控制层是否可见，序列结束只按原状态重启隐藏计时。
   bool _interactionControlsVisible = false;
+  // 下一集票据预读槽（长寿命）；离开播放页、后台、换身份即清空。
+  late final MediaPrefetch _prefetch;
+  // 应用处于真正后台（hidden/paused/detached）：跳过预读。
+  bool _appInBackground = false;
+  // 本会话已判定过下一集预读（首次到 80% 只判定一次）。
+  PlayerConfig? _prefetchJudgedFor;
+  // 已发出预读的下一集 ID；切到其他集时清槽。
+  int? _warmedEpisodeId;
 
   static const _controlsAutoHideDelay = Duration(seconds: 3);
 
@@ -111,6 +125,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final lifecycleState = WidgetsBinding.instance.lifecycleState;
     _inputFocused =
         lifecycleState == null || lifecycleState == AppLifecycleState.resumed;
+    _appInBackground =
+        lifecycleState == AppLifecycleState.hidden ||
+        lifecycleState == AppLifecycleState.paused ||
+        lifecycleState == AppLifecycleState.detached;
+    _prefetch = ref.read(mediaPrefetchProvider);
     _bindConfig();
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
@@ -123,10 +142,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (oldWidget.animeId != widget.animeId ||
         oldWidget.episodeId != widget.episodeId ||
         oldWidget.animeTitle != widget.animeTitle ||
-        oldWidget.episodeNumber != widget.episodeNumber) {
-      // 入参改番或改 episodeId 时重置本地选择，采用新参数。
+        oldWidget.episodeNumber != widget.episodeNumber ||
+        oldWidget.localOnly != widget.localOnly) {
+      // 入参改番、改 episodeId 或切换来源时重置本地选择，采用新参数。
       if (oldWidget.animeId != widget.animeId ||
-          oldWidget.episodeId != widget.episodeId) {
+          oldWidget.episodeId != widget.episodeId ||
+          oldWidget.localOnly != widget.localOnly) {
         _selectedEpisode = null;
       }
       // 配置重绑处于 widget 更新阶段：只同步失效本地句柄，旧句柄延后结束。
@@ -150,10 +171,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         token.isNotEmpty &&
         userId != null &&
         userId > 0;
-    final identity = valid ? (serverUrl, userId, widget.animeId) : null;
+    final identity = valid
+        ? (serverUrl, userId, widget.animeId, widget.localOnly)
+        : null;
     if (identity != _listIdentity) {
-      // 服务器/账号/番剧切换：旧列表与旧选择立即不可见，作废未完成的加载。
+      // 服务器/账号/番剧/来源切换：旧列表与旧选择立即不可见，作废未完成的加载。
       _listIdentity = identity;
+      // 换身份即清预读缓存并作废旧完成事件。
+      _clearPrefetch();
       _listGeneration++;
       _listLoading = false;
       if (identity == null) {
@@ -174,13 +199,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         token: token,
         animeTitle: widget.animeTitle,
         episodeNumber: selected?.epNumber ?? widget.episodeNumber,
+        localOnly: widget.localOnly,
       );
     } else {
       _config = null;
     }
     if (previous != _config) {
+      _prefetchJudgedFor = null;
+      final warmed = _warmedEpisodeId;
+      final current = _config;
+      if (warmed != null && (current == null || current.episodeId != warmed)) {
+        // 切到非目标集：清槽；切到目标集保留，由新会话取票时消费。
+        _clearPrefetch();
+      }
       _resetSessionUi();
     }
+  }
+
+  void _clearPrefetch() {
+    _warmedEpisodeId = null;
+    _prefetch.clear();
   }
 
   /// 会话重绑：重置首个控制层隐藏标记、取消旧手势提示定时器并清除旧提示，
@@ -232,7 +270,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _publishEpisodeList(
-    (String, int, int)? identity,
+    _ListIdentity? identity,
     _EpisodeListStatus status,
     List<Episode> items,
   ) {
@@ -255,7 +293,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       const <Episode>[],
     );
     try {
-      final episodes = await ref.read(animeApiProvider).listEpisodes(animeId);
+      final List<Episode> episodes;
+      if (identity.$4) {
+        // 本地专用：下载索引就绪后只查索引（刷新同样），不调用在线集数 API。
+        final downloads = ref.read(downloadProvider.notifier);
+        await downloads.ready;
+        if (!mounted || generation != _listGeneration) {
+          return;
+        }
+        episodes = downloads.localEpisodes(identity.$1, animeId);
+      } else {
+        episodes = await ref.read(animeApiProvider).listEpisodes(animeId);
+      }
       if (!mounted || generation != _listGeneration) {
         return;
       }
@@ -306,6 +355,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final focused = lifecycleState == AppLifecycleState.resumed;
     if (!focused) {
       _activeBoost = null;
+    }
+    switch (lifecycleState) {
+      case AppLifecycleState.resumed:
+        _appInBackground = false;
+      case AppLifecycleState.inactive:
+        break;
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        // 真正后台：清预读缓存并作废旧完成事件。
+        _appInBackground = true;
+        _clearPrefetch();
     }
     if (focused != _inputFocused && mounted) {
       setState(() {
@@ -368,6 +429,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     ref.listen<PlayerState>(provider, (previous, next) {
       _maybeScheduleInitialControlsHide(next, notifier);
+      _maybePrefetchNext(config, next);
       final notice = next.notice;
       if (notice != null && notice.isNotEmpty) {
         notifier.consumeNotice();
@@ -422,7 +484,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _isExiting = true;
         _endActiveBoost();
         _cancelControlsHide();
-        unawaited(notifier.pauseAndReport());
+        // 返回键退出即时 pop：保存由长寿命队列继续，失败已由 notifier 提示。
+        unawaited(_consumeErrors(notifier.pauseAndReport()));
       },
       child: Scaffold(
         backgroundColor: Colors.black,
@@ -947,7 +1010,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   _sliderWasPlaying = playerState.isPlaying;
                   _sliderPosition = playerState.position;
                   if (_sliderWasPlaying) {
-                    unawaited(notifier.pause());
+                    unawaited(_consumeErrors(notifier.pause()));
                   }
                   // pause 已同步更新意图，紧接着捕获版本供 seek 后条件续播。
                   _sliderIntentRevision = notifier.playbackIntentRevision;
@@ -1062,7 +1125,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _endActiveBoost();
     _cancelControlsHide();
     if (notifier != null) {
-      unawaited(notifier.pauseAndReport());
+      unawaited(_consumeErrors(notifier.pauseAndReport()));
     }
     if (mounted) {
       context.pop();
@@ -1073,10 +1136,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_switching || _isExiting) {
       return;
     }
-    if (notifier.currentState.isPlaying) {
-      await notifier.pause();
-    } else {
-      await notifier.play();
+    try {
+      if (notifier.currentState.isPlaying) {
+        await notifier.pause();
+      } else {
+        await notifier.play();
+      }
+    } catch (error) {
+      // 暂停失败的提示由 notifier 设置；这里只消费异常。
+      debugPrint('切换播放状态失败: $error');
     }
     if (!identical(notifier, _notifier)) {
       return;
@@ -1221,7 +1289,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ? _GestureAxis.horizontal
           : _GestureAxis.vertical;
       if (_gestureAxis == _GestureAxis.horizontal && _dragWasPlaying) {
-        unawaited(notifier.pause());
+        unawaited(_consumeErrors(notifier.pause()));
       }
       if (_gestureAxis == _GestureAxis.horizontal) {
         // 本次 pause 后立即捕获意图版本，不在 seek 完成时重取最新版本。
@@ -1567,7 +1635,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Widget _buildEpisodePickerBody(
     BuildContext sheetContext, {
     required int currentId,
-    required (String, int, int)? identity,
+    required _ListIdentity? identity,
   }) {
     final snapshot = identity == _listIdentity
         ? _visibleEpisodeList
@@ -1718,9 +1786,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _switching = false;
       });
       if (!_isExiting) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(content: Text('切换失败，请重试')));
+        // notifier 抛错前设置的 notice 在帧后显示；切换提示排在其后，保持最终可见。
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _isExiting) {
+            return;
+          }
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(const SnackBar(content: Text('切换失败，请重试')));
+        });
         _scheduleControlsHide();
       }
       return;
@@ -1746,6 +1820,52 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
+  /// 普通播放已稳定且当前进度首次到 80% 后，按 nextEpisodeOf 预取一个后继票据；
+  /// 时长未知、已下载后继、无后继、后台、降级、本地专用或会话不符则跳过。
+  void _maybePrefetchNext(PlayerConfig config, PlayerState playerState) {
+    if (!mounted || _prefetchJudgedFor == config || _config != config) {
+      return;
+    }
+    final duration = playerState.duration;
+    if (duration <= Duration.zero ||
+        !playerState.isPlaying ||
+        playerState.isBuffering ||
+        playerState.isLoading ||
+        playerState.isRestoring ||
+        playerState.isCompleted ||
+        playerState.error != null ||
+        playerState.position.inMilliseconds < duration.inMilliseconds * 0.8) {
+      return;
+    }
+    if (_appInBackground || _isExiting || _switching || config.localOnly) {
+      return;
+    }
+    final authState = ref.read(authProvider);
+    final stamp = authState.stamp;
+    if (authState.isSessionDegraded ||
+        stamp == null ||
+        stamp.serverUrl != config.serverUrl ||
+        stamp.userId != config.userId ||
+        !ref.read(apiClientProvider).matchesSession(stamp)) {
+      return;
+    }
+    final next = _nextEpisode;
+    if (next == null) {
+      return;
+    }
+    // 首次到 80%：本会话只判定一次，失败不重试。
+    _prefetchJudgedFor = config;
+    if (ref
+            .read(downloadProvider.notifier)
+            .localFilePath(config.serverUrl, next.id) !=
+        null) {
+      // 已下载后继：起播走本地文件，无需票据。
+      return;
+    }
+    _warmedEpisodeId = next.id;
+    _prefetch.warm(stamp, next.id);
+  }
+
   String get _playerTitle {
     final title = _config?.animeTitle?.trim() ?? '';
     final episode = _config?.episodeNumber ?? _currentEpisodeId;
@@ -1758,6 +1878,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _activeBoost = null;
     _switchSerial++;
     _listGeneration++;
+    // 离开播放页即清预读缓存并作废旧完成事件。
+    _clearPrefetch();
     _cancelControlsHide();
     _hintTimer?.cancel();
     _episodeList.dispose();
@@ -1812,6 +1934,20 @@ class _PlayerUnavailableScreen extends StatelessWidget {
 }
 
 enum _GestureAxis { horizontal, vertical }
+
+/// 集数列表身份：(serverUrl, userId, animeId, localOnly)。
+typedef _ListIdentity = (String, int, int, bool);
+
+/// 消费 fire-and-forget 入口的异常（退出、返回键、手势暂停），避免未处理 Future；
+/// 用户提示由 notifier 在抛错前设置。
+Future<void> _consumeErrors(Future<void> future) {
+  return future.then<void>(
+    (_) {},
+    onError: (Object error, StackTrace _) {
+      debugPrint('播放器后台操作失败: $error');
+    },
+  );
+}
 
 /// 集数列表快照的三态。
 enum _EpisodeListStatus { loading, ready, failed }

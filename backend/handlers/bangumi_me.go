@@ -80,21 +80,15 @@ func (h *BangumiMeHandler) Put(c *gin.Context) {
 		utils.Error(c, utils.CodeInternal, "校验 Bangumi 令牌失败")
 		return
 	}
-	if err := database.SaveBangumiToken(userID, token); err != nil {
+	// 同一事务保存 PAT、清该用户旧任务并按已看记录重建队列；失败整体回滚。
+	if err := database.BindAndSeed(userID, token); err != nil {
+		log.Printf("[Bangumi] 保存绑定并重建同步队列失败: %v", err)
 		utils.Error(c, utils.CodeInternal, "保存 Bangumi 令牌失败")
 		return
 	}
-	if err := database.EnqueueWatchedForUser(userID); err != nil {
-		// 令牌已保存：入队失败不回滚绑定，避免 UI 显示失败但 GET 已是 linked。
-		log.Printf("[Bangumi] 入队已看剧集失败: %v", err)
-	}
 	utils.Success(c, bangumiLinkStatus(token, true))
-	if h.sync != nil {
-		go func() {
-			defer func() { recover() }()
-			h.sync.Drain()
-		}()
-	}
+	// 写库成功后只唤醒后台单消费者，请求处理不等上游。
+	h.sync.Wake()
 }
 
 func (h *BangumiMeHandler) Delete(c *gin.Context) {
@@ -103,13 +97,35 @@ func (h *BangumiMeHandler) Delete(c *gin.Context) {
 		utils.Error(c, utils.CodeUnauthenticated, "未登录")
 		return
 	}
-	if err := database.DeleteBangumiOutboxByUser(userID); err != nil {
-		utils.Error(c, utils.CodeInternal, "清除同步队列失败")
+	// 先读当前 token 再条件解绑：只清除读到的那份绑定，绝不误删并发换上的新 PAT。
+	token, linked, err := database.GetBangumiToken(userID)
+	if err != nil {
+		utils.Error(c, utils.CodeInternal, "查询 Bangumi 绑定失败")
 		return
 	}
-	if err := database.DeleteBangumiToken(userID); err != nil {
+	if !linked {
+		token = ""
+	}
+	cleared, err := database.UnbindIfCurrent(userID, token)
+	if err != nil {
 		utils.Error(c, utils.CodeInternal, "解除 Bangumi 绑定失败")
 		return
+	}
+	if !cleared {
+		// 条件未命中：行已消失视为幂等成功；已换为另一非空 PAT 报 9999，失配不当作解绑成功。
+		current, stillLinked, err := database.GetBangumiToken(userID)
+		if err != nil {
+			utils.Error(c, utils.CodeInternal, "查询 Bangumi 绑定失败")
+			return
+		}
+		if stillLinked && current != "" {
+			utils.Error(c, utils.CodeInternal, services.ErrBindingChanged.Error())
+			return
+		}
+		if _, err := database.UnbindIfCurrent(userID, ""); err != nil {
+			utils.Error(c, utils.CodeInternal, "清除同步队列失败")
+			return
+		}
 	}
 	utils.Success(c, bangumiLinkData{Linked: false})
 }
@@ -137,6 +153,10 @@ func (h *BangumiMeHandler) Sync(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, services.ErrBangumiUnauthorized) {
 			utils.Error(c, utils.CodeInvalidParams, "Bangumi 令牌无效")
+			return
+		}
+		if errors.Is(err, services.ErrBindingChanged) {
+			utils.Error(c, utils.CodeInternal, services.ErrBindingChanged.Error())
 			return
 		}
 		utils.Error(c, utils.CodeInternal, "同步 Bangumi 进度失败")
